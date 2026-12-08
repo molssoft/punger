@@ -86,13 +86,14 @@ BrowseResult browseFiles(Terminal& terminal, const fs::path& start) {
     std::string cameFrom;  // folder we just left, so it is highlighted when we return
 
     while (true) {
-        const bool up = hasParent(current);
+        // At the top of a drive ".." still shows; it leads to the drive list.
+        const bool atRoot = !hasParent(current);
 
         std::error_code ec;
         const std::vector<Entry> entries = listDirectory(current, ec);
         if (ec) {
             MessageView(terminal, "Cannot open " + toUtf8(current) + "\n" + ec.message()).show();
-            if (!up) return {BrowseResult::Kind::AboveRoot, {}};  // unreadable drive: back to the drive list
+            if (atRoot) return {BrowseResult::Kind::AboveRoot, {}};  // unreadable drive: back to the drive list
             cameFrom = toUtf8(current.filename());
             current = current.parent_path();
             continue;
@@ -100,10 +101,8 @@ BrowseResult browseFiles(Terminal& terminal, const fs::path& start) {
 
         std::vector<TableView::Row> rows;
         std::vector<bool> isDirRow;  // directories are shown in green
-        if (up) {
-            rows.push_back({"..", "", ""});
-            isDirRow.push_back(true);
-        }
+        rows.push_back({"..", "", ""});  // row 0 is always ".."
+        isDirRow.push_back(true);
         for (const Entry& e : entries) {
             rows.push_back({e.name, e.modified, e.size});
             isDirRow.push_back(e.isDir);
@@ -122,7 +121,7 @@ BrowseResult browseFiles(Terminal& terminal, const fs::path& start) {
             const auto found = std::find_if(entries.begin(), entries.end(),
                                             [&](const Entry& e) { return e.name == cameFrom; });
             if (found != entries.end()) {
-                view.setInitialSelection(static_cast<std::size_t>(found - entries.begin()) + (up ? 1 : 0));
+                view.setInitialSelection(static_cast<std::size_t>(found - entries.begin()) + 1);
             }
         }
         cameFrom.clear();
@@ -135,14 +134,14 @@ BrowseResult browseFiles(Terminal& terminal, const fs::path& start) {
 
         // Backspace, or Enter on "..": one level up.
         const auto selection = view.selection();
-        if (view.outcome() == TableView::Outcome::Back || (up && *selection == 0)) {
-            if (!up) return {BrowseResult::Kind::AboveRoot, {}};
+        if (view.outcome() == TableView::Outcome::Back || *selection == 0) {
+            if (atRoot) return {BrowseResult::Kind::AboveRoot, {}};
             cameFrom = toUtf8(current.filename());
             current = current.parent_path();
             continue;
         }
 
-        const Entry& chosen = entries[*selection - (up ? 1 : 0)];
+        const Entry& chosen = entries[*selection - 1];
         const fs::path path = current / chosen.filename;
         if (chosen.isDir) {
             current = path;

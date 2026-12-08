@@ -18,7 +18,7 @@ struct BrowseResult {
 // Name / Date modified / Size. Directories come first.
 //
 //   Enter on a folder   open it
-//   Enter on ".."       go up one level
+//   Enter on ".."       go up one level (at the top of a drive: AboveRoot, the drive list)
 //   Enter on a file     pick that file
 //   Backspace           go up one level (above the root: AboveRoot)
 //   Escape              leave the browser (Cancelled)
