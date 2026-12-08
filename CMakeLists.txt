@@ -9,4 +9,7 @@ add_executable(punger
     src/main.cpp
     src/console.cpp
     src/menu_view.cpp
+    src/table_view.cpp
+    src/drives.cpp
+    src/drive_picker.cpp
 )

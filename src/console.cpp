@@ -10,6 +10,7 @@
 namespace console {
 
 void init() {
+    SetConsoleOutputCP(CP_UTF8);  // volume labels and file names may be non-ASCII
     const HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
