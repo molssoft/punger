@@ -16,8 +16,10 @@ class MenuScreen {
 public:
     using KeyReader = std::function<Key()>;
 
-    MenuScreen(std::ostream& out, KeyReader readKey)
-        : out_(out), readKey_(std::move(readKey)) {}
+    using WidthReader = std::function<int()>;
+
+    MenuScreen(std::ostream& out, KeyReader readKey, WidthReader width = [] { return 80; })
+        : out_(out), readKey_(std::move(readKey)), width_(std::move(width)) {}
 
     // Show the menu and handle input until it is closed.
     // Pass escapeCloses = false for the top-level menu; it then needs an exit item.
@@ -28,4 +30,5 @@ private:
 
     std::ostream& out_;
     KeyReader readKey_;
+    WidthReader width_;
 };

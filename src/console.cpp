@@ -17,6 +17,14 @@ void init() {
     }
 }
 
+int width() {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        return info.srWindow.Right - info.srWindow.Left + 1;
+    }
+    return 80;
+}
+
 Key readKey() {
     const int c = _getch();
     switch (c) {

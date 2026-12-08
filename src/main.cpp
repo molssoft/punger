@@ -6,7 +6,7 @@
 
 int main() {
     console::init();
-    MenuScreen screen(std::cout, console::readKey);
+    MenuScreen screen(std::cout, console::readKey, console::width);
 
     Menu options("Options");
     options.add("Sound", [] { std::cout << "Sound options...\n"; })

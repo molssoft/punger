@@ -1,6 +1,7 @@
 #include "menu_screen.h"
 
 #include <ostream>
+#include <string>
 
 namespace {
 constexpr const char* kHideCursor = "\x1b[?25l";
