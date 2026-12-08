@@ -67,6 +67,7 @@ void MenuView::onShow() {
                 case Key::PageDown:
                 case Key::Home:
                 case Key::End:
+                case Key::Backspace:
                 case Key::Other:
                     break;
             }

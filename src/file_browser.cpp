@@ -81,7 +81,7 @@ bool hasParent(const fs::path& p) { return p != p.root_path(); }
 
 }  // namespace
 
-std::optional<fs::path> browseFiles(Terminal& terminal, const fs::path& start) {
+BrowseResult browseFiles(Terminal& terminal, const fs::path& start) {
     fs::path current = start;
     std::string cameFrom;  // folder we just left, so it is highlighted when we return
 
@@ -92,7 +92,7 @@ std::optional<fs::path> browseFiles(Terminal& terminal, const fs::path& start) {
         const std::vector<Entry> entries = listDirectory(current, ec);
         if (ec) {
             MessageView(terminal, "Cannot open " + toUtf8(current) + "\n" + ec.message()).show();
-            if (!up) return std::nullopt;
+            if (!up) return {BrowseResult::Kind::AboveRoot, {}};  // unreadable drive: back to the drive list
             cameFrom = toUtf8(current.filename());
             current = current.parent_path();
             continue;
@@ -116,6 +116,7 @@ std::optional<fs::path> browseFiles(Terminal& terminal, const fs::path& start) {
             if (isDirRow[i]) view.setRowColor(i, TableView::Color::Green);
         }
         view.setHeading(toUtf8(current));
+        view.setBackspaceEnabled(true);
 
         if (!cameFrom.empty()) {
             const auto found = std::find_if(entries.begin(), entries.end(),
@@ -127,11 +128,15 @@ std::optional<fs::path> browseFiles(Terminal& terminal, const fs::path& start) {
         cameFrom.clear();
 
         view.show();
-        const auto selection = view.selection();
 
-        // Esc, or Enter on "..": one level up (or out, at the root).
-        if (!selection || (up && *selection == 0)) {
-            if (!up) return std::nullopt;
+        if (view.outcome() == TableView::Outcome::Cancelled) {
+            return {BrowseResult::Kind::Cancelled, {}};  // Esc: leave the browser
+        }
+
+        // Backspace, or Enter on "..": one level up.
+        const auto selection = view.selection();
+        if (view.outcome() == TableView::Outcome::Back || (up && *selection == 0)) {
+            if (!up) return {BrowseResult::Kind::AboveRoot, {}};
             cameFrom = toUtf8(current.filename());
             current = current.parent_path();
             continue;
@@ -142,7 +147,7 @@ std::optional<fs::path> browseFiles(Terminal& terminal, const fs::path& start) {
         if (chosen.isDir) {
             current = path;
         } else {
-            return path;
+            return {BrowseResult::Kind::File, path};
         }
     }
 }

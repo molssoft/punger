@@ -14,6 +14,7 @@
 //   PgUp / PgDn      move one page, Home / End jump to the first / last row
 //   Enter            choose the highlighted row; selection() then returns its index
 //   Escape           close without choosing (selection() is empty), unless escapeCloses is false
+//   Backspace        close with Outcome::Back, if enabled with setBackspaceEnabled()
 //
 // If there are more rows than fit on screen the list scrolls. Cells wider than the
 // screen are shortened with "..." (the first column gives way first).
@@ -45,6 +46,13 @@ public:
     // Row that is highlighted when the view opens (default: the first).
     void setInitialSelection(std::size_t index) { initial_ = index; }
 
+    // Let Backspace close the view too (reported as Outcome::Back). Off by default.
+    void setBackspaceEnabled(bool enabled) { backspaceEnabled_ = enabled; }
+
+    // How the last show() ended.
+    enum class Outcome { Selected, Back, Cancelled };
+    Outcome outcome() const { return outcome_; }
+
     // Index of the row chosen during the last show(), or empty if none was chosen.
     std::optional<std::size_t> selection() const { return selection_; }
 
@@ -64,5 +72,7 @@ private:
     std::string heading_;
     std::size_t initial_ = 0;
     bool escapeCloses_;
+    bool backspaceEnabled_ = false;
+    Outcome outcome_ = Outcome::Cancelled;
     std::optional<std::size_t> selection_;
 };

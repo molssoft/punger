@@ -39,6 +39,7 @@ Key readKey() {
     switch (c) {
         case 13: return Key::Enter;
         case 27: return Key::Escape;
+        case 8: return Key::Backspace;
         case 3:  // Ctrl+C
         case 26: // Ctrl+Z
         case EOF: return Key::Eof;

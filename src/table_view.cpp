@@ -121,6 +121,7 @@ void TableView::drawRows(std::size_t selected, std::size_t top, std::size_t visi
 void TableView::onShow() {
     std::ostream& out = terminal().out();
     selection_.reset();
+    outcome_ = Outcome::Cancelled;
 
     const int screenWidth = terminal().width();
     fitWidths(screenWidth);
@@ -182,8 +183,16 @@ void TableView::onShow() {
                 break;
             case Key::Enter:
                 selection_ = selected;
+                outcome_ = Outcome::Selected;
                 out << kShowCursor;
                 return;
+            case Key::Backspace:
+                if (backspaceEnabled_) {
+                    outcome_ = Outcome::Back;
+                    out << kShowCursor;
+                    return;
+                }
+                continue;
             case Key::Escape:
                 if (escapeCloses_) {
                     out << kShowCursor;

@@ -38,14 +38,16 @@ int main() {
                     start = drive->root;
                 }
 
-                // Esc at the top of a drive comes back here, to the drive list.
-                const auto file = browseFiles(terminal, start);
-                if (!file) continue;
+                // Esc leaves to the main menu; Backspace above the top of a drive
+                // comes back here, to the drive list.
+                const BrowseResult result = browseFiles(terminal, start);
+                if (result.kind == BrowseResult::Kind::Cancelled) return;
+                if (result.kind == BrowseResult::Kind::AboveRoot) continue;
 
-                settings.lastFolder = file->parent_path();
+                settings.lastFolder = result.file.parent_path();
                 settings.save();
 
-                const std::u8string name = file->u8string();
+                const std::u8string name = result.file.u8string();
                 MessageView(terminal, "Selected file:\n" + std::string(name.begin(), name.end())).show();
                 return;
             }
