@@ -9,6 +9,7 @@ constexpr const char* kShowCursor = "\x1b[?25h";
 constexpr const char* kClearLine = "\x1b[2K\r";
 constexpr const char* kInverse = "\x1b[7m";
 constexpr const char* kReset = "\x1b[0m";
+constexpr const char* kGreen = "\x1b[32m";
 constexpr std::size_t kGap = 3;         // spaces between columns
 constexpr std::size_t kPrefix = 3;      // "   " or " > " in front of each row
 constexpr std::size_t kMinFirstCol = 8;
@@ -105,11 +106,13 @@ void TableView::drawRows(std::size_t selected, std::size_t top, std::size_t visi
     if (redraw) out << "\x1b[" << visible << 'A';  // back to the first visible row
 
     for (std::size_t i = top; i < top + visible; ++i) {
+        const bool green = i < rowColors_.size() && rowColors_[i] == Color::Green;
         out << kClearLine;
+        if (green) out << kGreen;
         if (i == selected) {
             out << kInverse << " > " << format(rows_[i], false) << ' ' << kReset << '\n';
         } else {
-            out << "   " << format(rows_[i], false) << '\n';
+            out << "   " << format(rows_[i], false) << kReset << '\n';
         }
     }
     out.flush();

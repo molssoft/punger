@@ -31,6 +31,14 @@ public:
     TableView(Terminal& terminal, std::vector<Column> columns, std::vector<Row> rows,
               bool escapeCloses = true);
 
+    enum class Color { Default, Green };
+
+    // Text color of a whole row (rows are Default unless set).
+    void setRowColor(std::size_t row, Color color) {
+        if (rowColors_.size() <= row) rowColors_.resize(row + 1, Color::Default);
+        rowColors_[row] = color;
+    }
+
     // Optional line shown above the table (e.g. the current folder).
     void setHeading(std::string heading) { heading_ = std::move(heading); }
 
@@ -52,6 +60,7 @@ private:
     std::vector<Row> rows_;
     std::vector<std::size_t> naturalWidths_;  // widest cell per column
     std::vector<std::size_t> widths_;         // widths actually used (after fitting)
+    std::vector<Color> rowColors_;
     std::string heading_;
     std::size_t initial_ = 0;
     bool escapeCloses_;

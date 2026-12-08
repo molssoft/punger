@@ -99,14 +99,22 @@ std::optional<fs::path> browseFiles(Terminal& terminal, const fs::path& start) {
         }
 
         std::vector<TableView::Row> rows;
-        if (up) rows.push_back({"..", "", ""});
+        std::vector<bool> isDirRow;  // directories are shown in green
+        if (up) {
+            rows.push_back({"..", "", ""});
+            isDirRow.push_back(true);
+        }
         for (const Entry& e : entries) {
-            rows.push_back({e.isDir ? e.name + "\\" : e.name, e.modified, e.size});
+            rows.push_back({e.name, e.modified, e.size});
+            isDirRow.push_back(e.isDir);
         }
 
         TableView view(terminal,
                        {{"Name"}, {"Date modified"}, {"Size", TableView::Align::Right}},
                        std::move(rows));
+        for (std::size_t i = 0; i < isDirRow.size(); ++i) {
+            if (isDirRow[i]) view.setRowColor(i, TableView::Color::Green);
+        }
         view.setHeading(toUtf8(current));
 
         if (!cameFrom.empty()) {
