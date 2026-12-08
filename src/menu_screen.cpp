@@ -15,7 +15,12 @@ void MenuScreen::draw(const Menu& menu, std::size_t selected, bool redraw) const
     const auto& items = menu.items();
     if (redraw) out_ << "\x1b[" << (items.size() + 1) << 'A';  // back to the title line
 
-    out_ << kClearLine << "=== " << menu.title() << " ===\n";
+    // Title centred in a full-width bar of '='.
+    const std::string label = " " + menu.title() + " ";
+    const int total = width_();
+    const int fill = total > static_cast<int>(label.size()) ? total - static_cast<int>(label.size()) : 0;
+    const int left = fill / 2;
+    out_ << kClearLine << std::string(left, '=') << label << std::string(fill - left, '=') << '\n';
     for (std::size_t i = 0; i < items.size(); ++i) {
         out_ << kClearLine;
         if (i == selected) {
