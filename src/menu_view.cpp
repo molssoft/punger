@@ -36,6 +36,10 @@ void MenuView::onShow() {
 
     std::size_t selected = 0;
     while (true) {
+        menu_ = build_();  // the menu may have changed since the last pass
+        if (items.empty()) return;
+        if (selected >= items.size()) selected = items.size() - 1;
+
         out << kHideCursor;
         draw(selected, false);
 

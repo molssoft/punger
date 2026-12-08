@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <utility>
 
 #include "menu.h"
@@ -15,8 +16,16 @@
 // Pass escapeCloses = false for the top-level menu; it then needs an exit item.
 class MenuView : public View {
 public:
+    // Creates the menu. Called each time the view is about to (re)draw, so a menu
+    // can change with the application state (items added, removed, retitled).
+    using MenuBuilder = std::function<Menu()>;
+
+    MenuView(Terminal& terminal, MenuBuilder builder, bool escapeCloses = true)
+        : View(terminal), build_(std::move(builder)), menu_(build_()), escapeCloses_(escapeCloses) {}
+
+    // A menu that never changes.
     MenuView(Terminal& terminal, Menu menu, bool escapeCloses = true)
-        : View(terminal), menu_(std::move(menu)), escapeCloses_(escapeCloses) {}
+        : MenuView(terminal, MenuBuilder([m = std::move(menu)] { return m; }), escapeCloses) {}
 
 protected:
     void onShow() override;
@@ -24,6 +33,7 @@ protected:
 private:
     void draw(std::size_t selected, bool redraw) const;
 
+    MenuBuilder build_;
     Menu menu_;
     bool escapeCloses_;
 };
