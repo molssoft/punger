@@ -1,4 +1,4 @@
-#include "menu_screen.h"
+#include "menu_view.h"
 
 #include <ostream>
 #include <string>
@@ -11,80 +11,72 @@ constexpr const char* kInverse = "\x1b[7m";
 constexpr const char* kReset = "\x1b[0m";
 }  // namespace
 
-void MenuScreen::draw(const Menu& menu, std::size_t selected, bool redraw) const {
-    const auto& items = menu.items();
-    if (redraw) out_ << "\x1b[" << (items.size() + 1) << 'A';  // back to the title line
+void MenuView::draw(std::size_t selected, bool redraw) const {
+    std::ostream& out = terminal().out();
+    const auto& items = menu_.items();
+    if (redraw) out << "\x1b[" << (items.size() + 1) << 'A';  // back to the title line
 
     // Title centred in a full-width bar of '='.
-    const std::string label = " " + menu.title() + " ";
-    const int total = width_();
+    const std::string label = " " + menu_.title() + " ";
+    const int total = terminal().width();
     const int fill = total > static_cast<int>(label.size()) ? total - static_cast<int>(label.size()) : 0;
     const int left = fill / 2;
-    out_ << kClearLine << std::string(left, '=') << label << std::string(fill - left, '=') << '\n';
+    out << kClearLine << std::string(left, '=') << label << std::string(fill - left, '=') << '\n';
     for (std::size_t i = 0; i < items.size(); ++i) {
-        out_ << kClearLine;
+        out << kClearLine;
         if (i == selected) {
-            out_ << kInverse << " > " << items[i].label << ' ' << kReset << '\n';
+            out << kInverse << " > " << items[i].label << ' ' << kReset << '\n';
         } else {
-            out_ << "   " << items[i].label << '\n';
+            out << "   " << items[i].label << '\n';
         }
     }
-    out_.flush();
+    out.flush();
 }
 
-void MenuScreen::clear() const {
-    out_ << "\x1b[2J\x1b[H";
-    out_.flush();
-}
-
-void MenuScreen::waitForKey(const std::string& prompt) const {
-    out_ << '\n' << prompt << std::flush;
-    readKey_();
-    out_ << '\n';
-}
-
-void MenuScreen::run(const Menu& menu, bool escapeCloses) const {
-    const auto& items = menu.items();
+void MenuView::onShow() {
+    std::ostream& out = terminal().out();
+    const auto& items = menu_.items();
     if (items.empty()) return;
 
     std::size_t selected = 0;
     while (true) {
-        clear();
-        out_ << kHideCursor;
-        draw(menu, selected, false);
+        out << kHideCursor;
+        draw(selected, false);
 
         // Navigate until Enter (act) or Escape / end of input (close).
         bool acted = false;
         while (!acted) {
-            switch (readKey_()) {
+            switch (terminal().readKey()) {
                 case Key::Up:
                     selected = (selected + items.size() - 1) % items.size();
-                    draw(menu, selected, true);
+                    draw(selected, true);
                     break;
                 case Key::Down:
                     selected = (selected + 1) % items.size();
-                    draw(menu, selected, true);
+                    draw(selected, true);
                     break;
                 case Key::Enter:
                     acted = true;
                     break;
                 case Key::Escape:
-                    if (escapeCloses) {
-                        out_ << kShowCursor;
+                    if (escapeCloses_) {
+                        out << kShowCursor;
                         return;
                     }
                     break;
                 case Key::Eof:
-                    out_ << kShowCursor;
+                    out << kShowCursor;
                     return;
                 case Key::Other:
                     break;
             }
         }
 
-        out_ << kShowCursor;
+        out << kShowCursor;
         const MenuItem& item = items[selected];
         if (item.exits) return;
         if (item.action) item.action();
+
+        terminal().clear();  // back on this menu after the action: start from the top again
     }
 }

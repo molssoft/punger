@@ -1,0 +1,41 @@
+#pragma once
+
+#include <functional>
+#include <ostream>
+#include <string>
+#include <utility>
+
+#include "key.h"
+
+// The console as seen by views: where to write, where keys come from, how wide it is.
+// Injected so views can be tested without a real console.
+class Terminal {
+public:
+    using KeyReader = std::function<Key()>;
+    using WidthReader = std::function<int()>;
+
+    Terminal(std::ostream& out, KeyReader readKey, WidthReader width = [] { return 80; })
+        : out_(out), readKey_(std::move(readKey)), width_(std::move(width)) {}
+
+    std::ostream& out() const { return out_; }
+    Key readKey() const { return readKey_(); }
+    int width() const { return width_(); }
+
+    // Clear the screen and move the cursor to the top-left corner.
+    void clear() const {
+        out_ << "\x1b[2J\x1b[H";
+        out_.flush();
+    }
+
+    // Print a prompt and block until any key is pressed.
+    void waitForKey(const std::string& prompt = "Press any key to continue...") const {
+        out_ << '\n' << prompt << std::flush;
+        readKey_();
+        out_ << '\n';
+    }
+
+private:
+    std::ostream& out_;
+    KeyReader readKey_;
+    WidthReader width_;
+};

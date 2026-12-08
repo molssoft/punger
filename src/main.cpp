@@ -2,20 +2,22 @@
 
 #include "console.h"
 #include "menu.h"
-#include "menu_screen.h"
+#include "menu_view.h"
+#include "message_view.h"
+#include "terminal.h"
 
 int main() {
     console::init();
-    MenuScreen screen(std::cout, console::readKey, console::width);
+    Terminal terminal(std::cout, console::readKey, console::width);
 
-    Menu main("Punger");
-    main.add("Open binary", [&] {
-            screen.clear();
-            std::cout << "Open binary not implemented yet.\n";
-            screen.waitForKey();
-        })
+    MessageView openBinary(terminal, "Open binary not implemented yet.");
+
+    Menu menu("Punger");
+    menu.add("Open binary", [&] { openBinary.show(); })
         .addExit();
 
-    screen.run(main, /*escapeCloses=*/false);  // top level: only the Exit item leaves
+    // Top level: Esc does nothing, only the Exit item leaves.
+    MenuView mainMenu(terminal, std::move(menu), /*escapeCloses=*/false);
+    mainMenu.show();
     return 0;
 }
