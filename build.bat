@@ -7,4 +7,9 @@ cd /d "%~dp0"
 if not exist build\build.ninja (
     cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug || exit /b 1
 )
-cmake --build build || exit /b 1
+cmake --build build > builduild.log 2>&1
+if errorlevel 1 (
+    type builduild.log
+    exit /b 1
+)
+findstr /c:"no work to do" builduild.log >nul || type builduild.log
