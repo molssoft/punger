@@ -12,7 +12,7 @@ int main() {
 
     MessageView openBinary(terminal, "Open binary not implemented yet.");
 
-    Menu menu("Punger");
+    Menu menu("");  // no sub-heading; the view header already says Punger
     menu.add("Open binary", [&] { openBinary.show(); })
         .addExit();
 

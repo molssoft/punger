@@ -27,6 +27,16 @@ public:
         out_.flush();
     }
 
+    // Print text centred in a full-width bar of '='.
+    void bar(const std::string& text) const {
+        const std::string label = " " + text + " ";
+        const int total = width_();
+        const int size = static_cast<int>(label.size());
+        const int fill = total > size ? total - size : 0;
+        const int left = fill / 2;
+        out_ << std::string(left, '=') << label << std::string(fill - left, '=') << '\n';
+    }
+
     // Print a prompt and block until any key is pressed.
     void waitForKey(const std::string& prompt = "Press any key to continue...") const {
         out_ << '\n' << prompt << std::flush;

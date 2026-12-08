@@ -14,14 +14,10 @@ constexpr const char* kReset = "\x1b[0m";
 void MenuView::draw(std::size_t selected, bool redraw) const {
     std::ostream& out = terminal().out();
     const auto& items = menu_.items();
-    if (redraw) out << "\x1b[" << (items.size() + 1) << 'A';  // back to the title line
+    const bool hasTitle = !menu_.title().empty();
+    if (redraw) out << "\x1b[" << (items.size() + (hasTitle ? 1 : 0)) << 'A';  // back to the first menu line
 
-    // Title centred in a full-width bar of '='.
-    const std::string label = " " + menu_.title() + " ";
-    const int total = terminal().width();
-    const int fill = total > static_cast<int>(label.size()) ? total - static_cast<int>(label.size()) : 0;
-    const int left = fill / 2;
-    out << kClearLine << std::string(left, '=') << label << std::string(fill - left, '=') << '\n';
+    if (hasTitle) out << kClearLine << menu_.title() << '\n';  // optional sub-heading
     for (std::size_t i = 0; i < items.size(); ++i) {
         out << kClearLine;
         if (i == selected) {
@@ -77,6 +73,6 @@ void MenuView::onShow() {
         if (item.exits) return;
         if (item.action) item.action();
 
-        terminal().clear();  // back on this menu after the action: start from the top again
+        resetScreen();  // back on this menu after the action: start from the top again
     }
 }
