@@ -10,11 +10,13 @@
 // A View that shows rows in aligned columns and lets the user pick one.
 // Reusable for any list: drives, files, ...
 //
-//   Up / Down  move the highlight (wraps around)
-//   Enter      choose the highlighted row; selection() then returns its index
-//   Escape     close without choosing (selection() is empty), unless escapeCloses is false
+//   Up / Down        move the highlight (wraps around)
+//   PgUp / PgDn      move one page, Home / End jump to the first / last row
+//   Enter            choose the highlighted row; selection() then returns its index
+//   Escape           close without choosing (selection() is empty), unless escapeCloses is false
 //
-// Not yet handled: more rows than fit on screen (no scrolling).
+// If there are more rows than fit on screen the list scrolls. Cells wider than the
+// screen are shortened with "..." (the first column gives way first).
 class TableView : public View {
 public:
     enum class Align { Left, Right };
@@ -29,6 +31,12 @@ public:
     TableView(Terminal& terminal, std::vector<Column> columns, std::vector<Row> rows,
               bool escapeCloses = true);
 
+    // Optional line shown above the table (e.g. the current folder).
+    void setHeading(std::string heading) { heading_ = std::move(heading); }
+
+    // Row that is highlighted when the view opens (default: the first).
+    void setInitialSelection(std::size_t index) { initial_ = index; }
+
     // Index of the row chosen during the last show(), or empty if none was chosen.
     std::optional<std::size_t> selection() const { return selection_; }
 
@@ -37,11 +45,15 @@ protected:
 
 private:
     std::string format(const Row& row, bool header) const;
-    void drawRows(std::size_t selected, bool redraw) const;
+    void fitWidths(int screenWidth);
+    void drawRows(std::size_t selected, std::size_t top, std::size_t visible, bool redraw) const;
 
     std::vector<Column> columns_;
     std::vector<Row> rows_;
-    std::vector<std::size_t> widths_;  // display width of each column
+    std::vector<std::size_t> naturalWidths_;  // widest cell per column
+    std::vector<std::size_t> widths_;         // widths actually used (after fitting)
+    std::string heading_;
+    std::size_t initial_ = 0;
     bool escapeCloses_;
     std::optional<std::size_t> selection_;
 };

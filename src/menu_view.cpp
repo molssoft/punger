@@ -63,6 +63,10 @@ void MenuView::onShow() {
                 case Key::Eof:
                     out << kShowCursor;
                     return;
+                case Key::PageUp:
+                case Key::PageDown:
+                case Key::Home:
+                case Key::End:
                 case Key::Other:
                     break;
             }

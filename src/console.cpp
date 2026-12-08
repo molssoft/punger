@@ -26,6 +26,14 @@ int width() {
     return 80;
 }
 
+int height() {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        return info.srWindow.Bottom - info.srWindow.Top + 1;
+    }
+    return 30;
+}
+
 Key readKey() {
     const int c = _getch();
     switch (c) {
@@ -39,6 +47,10 @@ Key readKey() {
             switch (_getch()) {
                 case 72: return Key::Up;
                 case 80: return Key::Down;
+                case 73: return Key::PageUp;
+                case 81: return Key::PageDown;
+                case 71: return Key::Home;
+                case 79: return Key::End;
                 default: return Key::Other;
             }
         }

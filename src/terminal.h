@@ -14,12 +14,14 @@ public:
     using KeyReader = std::function<Key()>;
     using WidthReader = std::function<int()>;
 
-    Terminal(std::ostream& out, KeyReader readKey, WidthReader width = [] { return 80; })
-        : out_(out), readKey_(std::move(readKey)), width_(std::move(width)) {}
+    Terminal(std::ostream& out, KeyReader readKey, WidthReader width = [] { return 80; },
+             WidthReader height = [] { return 30; })
+        : out_(out), readKey_(std::move(readKey)), width_(std::move(width)), height_(std::move(height)) {}
 
     std::ostream& out() const { return out_; }
     Key readKey() const { return readKey_(); }
     int width() const { return width_(); }
+    int height() const { return height_(); }
 
     // Clear the screen and move the cursor to the top-left corner.
     void clear() const {
@@ -48,4 +50,5 @@ private:
     std::ostream& out_;
     KeyReader readKey_;
     WidthReader width_;
+    WidthReader height_;
 };

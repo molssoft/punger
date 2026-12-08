@@ -12,4 +12,5 @@ add_executable(punger
     src/table_view.cpp
     src/drives.cpp
     src/drive_picker.cpp
+    src/file_browser.cpp
 )

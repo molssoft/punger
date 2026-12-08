@@ -9,12 +9,48 @@ constexpr const char* kShowCursor = "\x1b[?25h";
 constexpr const char* kClearLine = "\x1b[2K\r";
 constexpr const char* kInverse = "\x1b[7m";
 constexpr const char* kReset = "\x1b[0m";
-constexpr std::size_t kGap = 3;  // spaces between columns
+constexpr std::size_t kGap = 3;         // spaces between columns
+constexpr std::size_t kPrefix = 3;      // "   " or " > " in front of each row
+constexpr std::size_t kMinFirstCol = 8;
 
-// Number of characters on screen for a UTF-8 string (skips continuation bytes).
+bool isContinuation(char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; }
+
+// Number of characters on screen for a UTF-8 string.
 std::size_t displayWidth(const std::string& s) {
-    return static_cast<std::size_t>(
-        std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
+    return static_cast<std::size_t>(std::count_if(s.begin(), s.end(), [](char c) { return !isContinuation(c); }));
+}
+
+// First `count` characters of a UTF-8 string.
+std::string head(const std::string& s, std::size_t count) {
+    std::size_t i = 0;
+    while (i < s.size() && count > 0) {
+        ++i;
+        while (i < s.size() && isContinuation(s[i])) ++i;
+        --count;
+    }
+    return s.substr(0, i);
+}
+
+// Shorten to at most `width` characters, ending in "..." when cut.
+std::string truncate(const std::string& s, std::size_t width) {
+    if (displayWidth(s) <= width) return s;
+    if (width <= 3) return head(s, width);
+    return head(s, width - 3) + "...";
+}
+
+// Last `width` characters, with "..." in front when cut (for long paths).
+std::string tail(const std::string& s, std::size_t width) {
+    const std::size_t w = displayWidth(s);
+    if (w <= width) return s;
+    if (width <= 3) return head(s, width);
+    std::size_t skip = w - (width - 3);
+    std::size_t i = 0;
+    while (i < s.size() && skip > 0) {
+        ++i;
+        while (i < s.size() && isContinuation(s[i])) ++i;
+        --skip;
+    }
+    return "..." + s.substr(i);
 }
 }  // namespace
 
@@ -24,12 +60,29 @@ TableView::TableView(Terminal& terminal, std::vector<Column> columns, std::vecto
       columns_(std::move(columns)),
       rows_(std::move(rows)),
       escapeCloses_(escapeCloses) {
-    widths_.resize(columns_.size());
+    naturalWidths_.resize(columns_.size());
     for (std::size_t c = 0; c < columns_.size(); ++c) {
-        widths_[c] = displayWidth(columns_[c].header);
+        naturalWidths_[c] = displayWidth(columns_[c].header);
         for (const Row& row : rows_) {
-            if (c < row.size()) widths_[c] = std::max(widths_[c], displayWidth(row[c]));
+            if (c < row.size()) naturalWidths_[c] = std::max(naturalWidths_[c], displayWidth(row[c]));
         }
+    }
+    widths_ = naturalWidths_;
+}
+
+// Make the table fit the screen by narrowing the first column if needed.
+void TableView::fitWidths(int screenWidth) {
+    widths_ = naturalWidths_;
+    if (widths_.empty()) return;
+
+    std::size_t total = kPrefix + 1;  // +1: trailing space of the highlighted row
+    for (std::size_t c = 0; c < widths_.size(); ++c) total += widths_[c] + (c > 0 ? kGap : 0);
+
+    const std::size_t screen = screenWidth > 0 ? static_cast<std::size_t>(screenWidth) : 80;
+    if (total > screen) {
+        const std::size_t excess = total - screen;
+        const std::size_t target = widths_[0] > excess ? widths_[0] - excess : 0;
+        widths_[0] = std::max(kMinFirstCol, std::min(widths_[0], target));
     }
 }
 
@@ -38,7 +91,8 @@ std::string TableView::format(const Row& row, bool header) const {
     std::string line;
     for (std::size_t c = 0; c < columns_.size(); ++c) {
         const std::string empty;
-        const std::string& cell = header ? columns_[c].header : (c < row.size() ? row[c] : empty);
+        const std::string& raw = header ? columns_[c].header : (c < row.size() ? row[c] : empty);
+        const std::string cell = truncate(raw, widths_[c]);
         const std::string pad(widths_[c] - displayWidth(cell), ' ');
         if (c > 0) line.append(kGap, ' ');
         line += columns_[c].align == Align::Right ? pad + cell : cell + pad;
@@ -46,11 +100,11 @@ std::string TableView::format(const Row& row, bool header) const {
     return line;
 }
 
-void TableView::drawRows(std::size_t selected, bool redraw) const {
+void TableView::drawRows(std::size_t selected, std::size_t top, std::size_t visible, bool redraw) const {
     std::ostream& out = terminal().out();
-    if (redraw) out << "\x1b[" << rows_.size() << 'A';  // back to the first row
+    if (redraw) out << "\x1b[" << visible << 'A';  // back to the first visible row
 
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
+    for (std::size_t i = top; i < top + visible; ++i) {
         out << kClearLine;
         if (i == selected) {
             out << kInverse << " > " << format(rows_[i], false) << ' ' << kReset << '\n';
@@ -65,7 +119,14 @@ void TableView::onShow() {
     std::ostream& out = terminal().out();
     selection_.reset();
 
-    // Header and separator.
+    const int screenWidth = terminal().width();
+    fitWidths(screenWidth);
+
+    if (!heading_.empty()) {
+        out << tail(heading_, static_cast<std::size_t>(std::max(screenWidth - 1, 4))) << '\n';
+    }
+
+    // Column header and separator.
     out << "   " << format({}, true) << '\n';
     std::size_t total = 0;
     for (std::size_t c = 0; c < widths_.size(); ++c) total += widths_[c] + (c > 0 ? kGap : 0);
@@ -77,19 +138,44 @@ void TableView::onShow() {
         return;
     }
 
-    std::size_t selected = 0;
-    out << kHideCursor;
-    drawRows(selected, false);
+    // Rows that fit: screen height minus app bar, heading, column header, separator,
+    // and one spare line so the screen never scrolls.
+    const std::size_t above = 1 + (heading_.empty() ? 0 : 1) + 2;
+    const std::size_t height = static_cast<std::size_t>(std::max(terminal().height(), 1));
+    const std::size_t available = height > above + 1 ? height - above - 1 : 1;
+    const std::size_t visible = std::min(rows_.size(), std::max<std::size_t>(available, 1));
 
+    std::size_t selected = std::min(initial_, rows_.size() - 1);
+    std::size_t top = 0;
+    auto scrollIntoView = [&] {
+        if (selected < top) top = selected;
+        if (selected >= top + visible) top = selected + 1 - visible;
+    };
+    scrollIntoView();
+
+    out << kHideCursor;
+    drawRows(selected, top, visible, false);
+
+    const std::size_t last = rows_.size() - 1;
     while (true) {
         switch (terminal().readKey()) {
             case Key::Up:
-                selected = (selected + rows_.size() - 1) % rows_.size();
-                drawRows(selected, true);
+                selected = selected == 0 ? last : selected - 1;
                 break;
             case Key::Down:
-                selected = (selected + 1) % rows_.size();
-                drawRows(selected, true);
+                selected = selected == last ? 0 : selected + 1;
+                break;
+            case Key::PageUp:
+                selected = selected > visible ? selected - visible : 0;
+                break;
+            case Key::PageDown:
+                selected = std::min(last, selected + visible);
+                break;
+            case Key::Home:
+                selected = 0;
+                break;
+            case Key::End:
+                selected = last;
                 break;
             case Key::Enter:
                 selection_ = selected;
@@ -100,12 +186,14 @@ void TableView::onShow() {
                     out << kShowCursor;
                     return;
                 }
-                break;
+                continue;
             case Key::Eof:
                 out << kShowCursor;
                 return;
             case Key::Other:
-                break;
+                continue;
         }
+        scrollIntoView();
+        drawRows(selected, top, visible, true);
     }
 }
