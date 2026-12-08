@@ -32,12 +32,24 @@ void MenuScreen::draw(const Menu& menu, std::size_t selected, bool redraw) const
     out_.flush();
 }
 
+void MenuScreen::clear() const {
+    out_ << "\x1b[2J\x1b[H";
+    out_.flush();
+}
+
+void MenuScreen::waitForKey(const std::string& prompt) const {
+    out_ << '\n' << prompt << std::flush;
+    readKey_();
+    out_ << '\n';
+}
+
 void MenuScreen::run(const Menu& menu, bool escapeCloses) const {
     const auto& items = menu.items();
     if (items.empty()) return;
 
     std::size_t selected = 0;
     while (true) {
+        clear();
         out_ << kHideCursor;
         draw(menu, selected, false);
 
