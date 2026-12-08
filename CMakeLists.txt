@@ -7,5 +7,6 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_executable(punger
     src/main.cpp
+    src/console.cpp
     src/menu_screen.cpp
 )

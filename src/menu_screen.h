@@ -1,28 +1,31 @@
 #pragma once
 
-#include <cstddef>
+#include <functional>
 #include <iosfwd>
-#include <optional>
 
+#include "key.h"
 #include "menu.h"
 
-// The view: renders a Menu to a stream and reads the user's choice.
-// Streams are injected so the screen can be tested without a console.
+// The view: renders a Menu to a stream and navigates it with keys.
+// Output stream and key source are injected so it can be tested without a console.
+//
+//   Up / Down  move the highlight (wraps around)
+//   Enter      run the highlighted item (or close the menu if it is an exit item)
+//   Escape     close the menu without selecting, unless escapeCloses is false
 class MenuScreen {
 public:
-    MenuScreen(std::ostream& out, std::istream& in) : out_(out), in_(in) {}
+    using KeyReader = std::function<Key()>;
 
-    // Draw the menu. Items are numbered from 1; 0 is always "Exit".
-    void render(const Menu& menu) const;
+    MenuScreen(std::ostream& out, KeyReader readKey)
+        : out_(out), readKey_(std::move(readKey)) {}
 
-    // Prompt until a valid choice is entered.
-    // Returns the item index, or nullopt for Exit / end of input.
-    std::optional<std::size_t> readChoice(const Menu& menu) const;
-
-    // Show the menu, run the chosen item's action, repeat until Exit.
-    void run(const Menu& menu) const;
+    // Show the menu and handle input until it is closed.
+    // Pass escapeCloses = false for the top-level menu; it then needs an exit item.
+    void run(const Menu& menu, bool escapeCloses = true) const;
 
 private:
+    void draw(const Menu& menu, std::size_t selected, bool redraw) const;
+
     std::ostream& out_;
-    std::istream& in_;
+    KeyReader readKey_;
 };

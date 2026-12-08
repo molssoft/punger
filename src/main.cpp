@@ -1,14 +1,22 @@
 #include <iostream>
 
+#include "console.h"
 #include "menu.h"
 #include "menu_screen.h"
 
 int main() {
+    console::init();
+    MenuScreen screen(std::cout, console::readKey);
+
+    Menu options("Options");
+    options.add("Sound", [] { std::cout << "Sound options...\n"; })
+           .add("Video", [] { std::cout << "Video options...\n"; });
+
     Menu main("Punger");
     main.add("New game", [] { std::cout << "Starting new game...\n"; })
-        .add("Options", [] { std::cout << "Options not implemented yet.\n"; });
+        .add("Options", [&] { screen.run(options); })  // Esc returns to the main menu
+        .addExit();
 
-    MenuScreen screen(std::cout, std::cin);
-    screen.run(main);
+    screen.run(main, /*escapeCloses=*/false);  // top level: only the Exit item leaves
     return 0;
 }

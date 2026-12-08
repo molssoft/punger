@@ -1,42 +1,72 @@
 #include "menu_screen.h"
 
-#include <iostream>
-#include <string>
+#include <ostream>
 
-void MenuScreen::render(const Menu& menu) const {
-    out_ << "\n=== " << menu.title() << " ===\n";
+namespace {
+constexpr const char* kHideCursor = "\x1b[?25l";
+constexpr const char* kShowCursor = "\x1b[?25h";
+constexpr const char* kClearLine = "\x1b[2K\r";
+constexpr const char* kInverse = "\x1b[7m";
+constexpr const char* kReset = "\x1b[0m";
+}  // namespace
+
+void MenuScreen::draw(const Menu& menu, std::size_t selected, bool redraw) const {
     const auto& items = menu.items();
+    if (redraw) out_ << "\x1b[" << (items.size() + 1) << 'A';  // back to the title line
+
+    out_ << kClearLine << "=== " << menu.title() << " ===\n";
     for (std::size_t i = 0; i < items.size(); ++i) {
-        out_ << "  " << (i + 1) << ") " << items[i].label << '\n';
-    }
-    out_ << "  0) Exit\n";
-}
-
-std::optional<std::size_t> MenuScreen::readChoice(const Menu& menu) const {
-    std::string line;
-    while (true) {
-        out_ << "> " << std::flush;
-        if (!std::getline(in_, line)) return std::nullopt;  // end of input
-
-        try {
-            std::size_t pos = 0;
-            const unsigned long n = std::stoul(line, &pos);
-            if (pos == line.size()) {
-                if (n == 0) return std::nullopt;
-                if (n <= menu.items().size()) return static_cast<std::size_t>(n - 1);
-            }
-        } catch (const std::exception&) {
-            // fall through to the error message
+        out_ << kClearLine;
+        if (i == selected) {
+            out_ << kInverse << " > " << items[i].label << ' ' << kReset << '\n';
+        } else {
+            out_ << "   " << items[i].label << '\n';
         }
-        out_ << "Invalid choice.\n";
     }
+    out_.flush();
 }
 
-void MenuScreen::run(const Menu& menu) const {
+void MenuScreen::run(const Menu& menu, bool escapeCloses) const {
+    const auto& items = menu.items();
+    if (items.empty()) return;
+
+    std::size_t selected = 0;
     while (true) {
-        render(menu);
-        const auto choice = readChoice(menu);
-        if (!choice) return;
-        if (const auto& action = menu.items()[*choice].action) action();
+        out_ << '\n' << kHideCursor;
+        draw(menu, selected, false);
+
+        // Navigate until Enter (act) or Escape / end of input (close).
+        bool acted = false;
+        while (!acted) {
+            switch (readKey_()) {
+                case Key::Up:
+                    selected = (selected + items.size() - 1) % items.size();
+                    draw(menu, selected, true);
+                    break;
+                case Key::Down:
+                    selected = (selected + 1) % items.size();
+                    draw(menu, selected, true);
+                    break;
+                case Key::Enter:
+                    acted = true;
+                    break;
+                case Key::Escape:
+                    if (escapeCloses) {
+                        out_ << kShowCursor;
+                        return;
+                    }
+                    break;
+                case Key::Eof:
+                    out_ << kShowCursor;
+                    return;
+                case Key::Other:
+                    break;
+            }
+        }
+
+        out_ << kShowCursor;
+        const MenuItem& item = items[selected];
+        if (item.exits) return;
+        if (item.action) item.action();
     }
 }
