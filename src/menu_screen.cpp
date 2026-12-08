@@ -32,7 +32,7 @@ void MenuScreen::run(const Menu& menu, bool escapeCloses) const {
 
     std::size_t selected = 0;
     while (true) {
-        out_ << '\n' << kHideCursor;
+        out_ << kHideCursor;
         draw(menu, selected, false);
 
         // Navigate until Enter (act) or Escape / end of input (close).
