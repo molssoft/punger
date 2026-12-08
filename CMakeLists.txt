@@ -13,4 +13,6 @@ add_executable(punger
     src/drives.cpp
     src/drive_picker.cpp
     src/file_browser.cpp
+    src/ini_file.cpp
+    src/settings.cpp
 )
