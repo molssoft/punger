@@ -33,6 +33,72 @@ std::string list(const std::vector<std::uint8_t>& regs) {
     return s;
 }
 
+constexpr std::uint8_t kArgRegs[4] = {1, 2, 8, 9};  // rcx, rdx, r8, r9
+
+void addMem(const ir::Operand& o, std::uint32_t& mask) {
+    if (o.kind == ir::Operand::Kind::Reg) mask |= 1u << (o.reg & 15);
+    else if (o.kind == ir::Operand::Kind::Mem) {
+        if (o.mem.base >= 0) mask |= 1u << (o.mem.base & 15);
+        if (o.mem.index >= 0) mask |= 1u << (o.mem.index & 15);
+    }
+}
+
+// Registers read by `in` (as operands or address components).
+std::uint32_t readMask(const ir::Inst& in) {
+    std::uint32_t m = 0;
+    addMem(in.a, m);
+    addMem(in.b, m);
+    if (in.dst.kind == ir::Operand::Kind::Mem) addMem(in.dst, m);
+    // A conditional or partial-width write also depends on the old value.
+    if (in.dst.kind == ir::Operand::Kind::Reg && (in.op == ir::Op::CMov || in.dst.size < 4)) addMem(in.dst, m);
+    return m;
+}
+
+bool isBarrier(ir::Op op) {
+    switch (op) {
+        case ir::Op::Call: case ir::Op::Asm: case ir::Op::Intrinsic: case ir::Op::Jmp: case ir::Op::Br:
+        case ir::Op::JmpInd: case ir::Op::Ret: case ir::Op::Trap:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// For the call at `ci`: which instructions just before it set up its arguments, and so can be
+// written as the call's argument list. An assignment to rcx / rdx / r8 / r9 is moved down to the
+// call when nothing in between reads that register, writes one of the assignment's sources or
+// (for a load) writes memory. Result: (argument index, instruction index) pairs.
+std::vector<std::pair<int, std::size_t>> findCallArgs(const ir::Block& b, std::size_t ci, const ir::Frame& frame,
+                                                      std::size_t bi) {
+    std::vector<std::pair<int, std::size_t>> found;
+    std::uint32_t readAfter = 0, writtenAfter = 0;
+    bool memWritten = false;
+    bool decided[4] = {};
+    addMem(b.insts[ci].a, readAfter);  // an indirect call reads its target
+    for (std::size_t i = ci; i-- > 0;) {
+        const ir::Inst& in = b.insts[i];
+        if (isBarrier(in.op)) break;
+        if (in.dst.kind == ir::Operand::Kind::Reg) {
+            for (int n = 0; n < 4; ++n) {
+                if (decided[n] || in.dst.reg != kArgRegs[n]) continue;
+                decided[n] = true;
+                const bool simple = (in.op == ir::Op::Mov || in.op == ir::Op::Load || in.op == ir::Op::Lea ||
+                                     in.op == ir::Op::ZExt || in.op == ir::Op::SExt) &&
+                                    !in.dst.high8 && (in.dst.size == 4 || in.dst.size == 8) &&
+                                    in.a.kind != ir::Operand::Kind::Xmm &&
+                                    frame.at(bi, i) == ir::FrameKind::None;
+                if (simple && !(readAfter >> in.dst.reg & 1) && !(readMask(in) & writtenAfter) &&
+                    !(in.op == ir::Op::Load && memWritten))
+                    found.emplace_back(n, i);
+            }
+        }
+        readAfter |= readMask(in);
+        if (in.dst.kind == ir::Operand::Kind::Reg) writtenAfter |= 1u << (in.dst.reg & 15);
+        if (in.op == ir::Op::Store) memWritten = true;
+    }
+    return found;
+}
+
 }  // namespace
 
 void addSources(Stmt& s, const std::vector<std::uint64_t>& addrs) {
@@ -62,13 +128,38 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
         std::vector<std::uint8_t> restored;
         std::uint64_t freed = 0;
         bool fromRbp = false;
+        // Argument set-up folded into calls: instruction index -> folded away; call index -> its arguments.
+        std::vector<bool> folded(b.insts.size(), false);
+        std::vector<std::vector<std::pair<int, std::size_t>>> callArgs(b.insts.size());
+        for (std::size_t i = 0; i < b.insts.size(); ++i) {
+            if (b.insts[i].op != ir::Op::Call) continue;
+            callArgs[i] = findCallArgs(b, i, frame, bi);
+            for (const auto& arg : callArgs[i]) folded[arg.second] = true;
+        }
         for (std::size_t i = 0; i < b.insts.size(); ++i) {
             const ir::Inst& in = b.insts[i];
+            if (folded[i]) continue;
             const ir::FrameKind k = frame.at(bi, i);
             if (k == ir::FrameKind::None) {
                 Stmt s;
                 s.text = ir::toString(b, i, namer) + ";";
                 s.srcAddrs = {in.addr};
+                if (!callArgs[i].empty()) {
+                    int highest = 0;
+                    for (const auto& arg : callArgs[i]) highest = std::max(highest, arg.first);
+                    std::string args;
+                    for (int n = 0; n <= highest; ++n) {
+                        std::string expr = kRegNames[kArgRegs[n]];  // not set up here: the register as it is
+                        for (const auto& arg : callArgs[i]) {
+                            if (arg.first != n) continue;
+                            const std::string line = ir::toString(b, arg.second, namer);
+                            expr = line.substr(line.find(" = ") + 3);
+                            addSources(s, {b.insts[arg.second].addr});
+                        }
+                        args += (n ? ", " : "") + expr;
+                    }
+                    s.text = s.text.substr(0, s.text.size() - 1) + "(" + args + ");";
+                }
                 out.lines.push_back(std::move(s));
                 continue;
             }
