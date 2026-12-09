@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <vector>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -144,7 +145,35 @@ int main() {
     // Opens the hex view with the disassembly column filled in when the file is x64.
     auto openHex = [&](std::optional<std::uint64_t> mark) {
         if (pe) loadAnalysis();
-        HexView(terminal, *g_selectedFile, mark, disassembly.get()).show();
+        HexView view(terminal, *g_selectedFile, mark, disassembly.get());
+        // I: show the IR of the function the cursor is in; nothing happens outside known code.
+        view.onIr = [&](std::uint64_t offset) {
+            if (!pe || !disassembly) return;
+            const auto rva = pe->fileOffsetToRva(offset);
+            if (!rva || !disassembly->instructionAt(offset)) return;
+            const Function* f = analysis.functionContaining(*rva);
+            if (!f) return;
+            auto hex8 = [](std::uint32_t v) {
+                char buf[16];
+                std::snprintf(buf, sizeof buf, "%08X", v);
+                return std::string(buf);
+            };
+            const std::uint64_t base = pe->imageBase();
+            const auto fn = Lifter(*disassembly, analysis, base).lift(f->rva);
+            if (!fn) return;
+            const ir::Namer namer = [&](std::uint64_t va) -> std::string {
+                if (va < base || va - base > 0xFFFFFFFFull) return {};
+                const auto target = static_cast<std::uint32_t>(va - base);
+                const Function* t = analysis.functionAt(target);
+                if (!t) return {};
+                return t->name.empty() ? "sub_" + hex8(target) : t->name;
+            };
+            const std::string name = f->name.empty() ? "sub_" + hex8(f->rva) : f->name;
+            TextView(terminal, "IR of " + name + "   (Up/Down/PgUp/PgDn: scroll, Esc: back)",
+                     ir::toString(*fn, namer))
+                .show();
+        };
+        view.show();
     };
 
     auto buildMainMenu = [&] {
@@ -241,6 +270,76 @@ int main() {
                                  ir::toString(*fn, namer))
                             .show();
                     }
+                });
+
+                menu.add("Export IR code", [&] {
+                    if (!disassembly || analysis.functions().empty()) {
+                        MessageView(terminal, "No functions known yet.").show();
+                        return;
+                    }
+                    // <punger.exe dir>/<binary name>_ir/<rva>_<name>.txt, one file per function.
+                    const std::filesystem::path dir =
+                        console::executableDir() / (g_selectedFile->filename().string() + "_ir");
+                    std::error_code ec;
+                    std::filesystem::create_directories(dir, ec);
+                    if (ec) {
+                        MessageView(terminal, "Cannot create " + toUtf8(dir) + ": " + ec.message()).show();
+                        return;
+                    }
+                    auto hex8 = [](std::uint32_t v) {
+                        char buf[16];
+                        std::snprintf(buf, sizeof buf, "%08X", v);
+                        return std::string(buf);
+                    };
+                    // Earlier exports of a different build leave files nothing will overwrite: remove the
+                    // ones this export would have made (<8 hex digits>_*.txt) and leave everything else.
+                    std::size_t removed = 0;
+                    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                        const std::string n = toUtf8(entry.path().filename());
+                        const bool ours = n.size() > 13 && n[8] == '_' && n.ends_with(".txt") &&
+                                          std::all_of(n.begin(), n.begin() + 8, [](unsigned char c) { return std::isxdigit(c); });
+                        std::error_code rc;
+                        if (ours && entry.is_regular_file(rc) && std::filesystem::remove(entry.path(), rc)) ++removed;
+                    }
+                    const std::uint64_t base = pe->imageBase();
+                    const Lifter lifter(*disassembly, analysis, base);
+                    const ir::Namer namer = [&](std::uint64_t va) -> std::string {
+                        if (va < base || va - base > 0xFFFFFFFFull) return {};
+                        const auto rva = static_cast<std::uint32_t>(va - base);
+                        const Function* f = analysis.functionAt(rva);
+                        if (!f) return {};
+                        return f->name.empty() ? "sub_" + hex8(rva) : f->name;
+                    };
+                    std::size_t written = 0, skipped = 0, failed = 0, done = 0;
+                    const std::size_t total = analysis.functions().size();
+                    std::ostream& out_ = terminal.out();
+                    auto progress = [&] {
+                        out_ << "\x1b[2K\rExporting IR: " << done << " / " << total << " (" << written
+                             << " written, " << skipped << " skipped)" << std::flush;
+                    };
+                    out_ << '\n';
+                    progress();
+                    for (const auto& [rva, f] : analysis.functions()) {
+                        if (done++ % 16 == 0) progress();
+                        const auto fn = lifter.lift(rva);
+                        if (!fn) {
+                            ++skipped;  // no code at the start (e.g. forwarders, undiscovered code)
+                            continue;
+                        }
+                        std::string name = f.name.empty() ? "sub_" + hex8(rva) : f.name;
+                        for (char& c : name)
+                            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != '-') c = '_';
+                        std::ofstream out(dir / (hex8(rva) + "_" + name + ".txt"), std::ios::binary);
+                        out << ir::toString(*fn, namer);
+                        if (out) ++written; else ++failed;
+                    }
+                    progress();
+                    out_ << '\n';
+                    std::string text = "Wrote " + std::to_string(written) + " functions to\n" + toUtf8(dir) + "\n";
+                    if (removed) text += std::to_string(removed) + " files of an earlier export removed\n";
+                    if (skipped) text += std::to_string(skipped) + " skipped (no code to lift)\n";
+                    if (failed) text += std::to_string(failed) + " could not be written\n";
+                    MessageView(terminal, text).show();
                 });
 
                 menu.add("Show sections (" + std::to_string(pe->sections().size()) + ")", [&] {

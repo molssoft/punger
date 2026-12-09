@@ -13,6 +13,8 @@ class Disassembly;
 // The function is found like the disassembly descent does it: from the entry, following
 // fall-through, conditional and unconditional jumps, until the flow ends. A jump to the start
 // of another known function is a tail call (Inst::external), not part of this function.
+// A function is presumed not to run past the start of the next known function: the code is cut
+// there, and a jump to or beyond it counts as a tail call.
 // Instructions the lifter does not model become Op::Unknown, so partial results are still usable.
 //
 // Modelled so far: mov / movzx / movsx / movsxd / lea, add / sub / and / or / xor / inc / dec /

@@ -64,6 +64,8 @@ public:
 
     // File offset of an RVA, or nullopt if it is not backed by data in the file (e.g. zero-fill of a section).
     std::optional<std::uint64_t> rvaToFileOffset(std::uint32_t rva) const;
+    // The reverse: the RVA of a file offset, or nullopt if it is outside every section's data.
+    std::optional<std::uint32_t> fileOffsetToRva(std::uint64_t offset) const;
 
     std::string machineName() const;
     std::string subsystemName() const;

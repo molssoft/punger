@@ -196,6 +196,7 @@ void HexView::onShow() {
         while (true) {
             const std::uint64_t beforeCursor = cursor;
             const Pane beforePane = pane;
+            bool redrawNow = false;
             const std::uint64_t page = static_cast<std::uint64_t>(visible) * kBytesPerRow;
             const Key key = terminal().readKey();
             if (key == Key::Resize) {
@@ -262,6 +263,15 @@ void HexView::onShow() {
                             cursor = *target;
                         }
                     break;
+                case Key::I:
+                    if (onIr) {
+                        onIr(cursor);
+                        resetScreen();  // the handler drew over the screen
+                        out << kHideCursor;
+                        redraw = false;
+                        redrawNow = true;
+                    }
+                    break;
                 case Key::Backspace:
                     // Back to where the last followed branch started.
                     if (!trail.empty()) {
@@ -278,7 +288,7 @@ void HexView::onShow() {
             }
             // Page / Home / End can land in the middle of an instruction or in undecoded bytes.
             if (pane == Pane::Asm && cursor != beforeCursor) snapToInstruction(cursor);
-            if (cursor != beforeCursor || pane != beforePane) break;
+            if (redrawNow || cursor != beforeCursor || pane != beforePane) break;
         }
     }
 }

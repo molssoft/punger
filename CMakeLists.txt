@@ -74,6 +74,7 @@ add_executable(punger
     src/hex_view.cpp
     src/ir.cpp
     src/lifter.cpp
+    src/signature.cpp
     src/text_view.cpp
     src/ini_file.cpp
     src/pe_info.cpp

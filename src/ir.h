@@ -18,6 +18,11 @@
 //    into the full register, a write of 8 or 16 bits keeps the rest. Reads truncate.
 //  - Memory operands only appear in Load, Store, Lea, Call and JmpInd. Everything else works on
 //    registers, temporaries and immediates.
+//  - idiv / div become a quotient and a remainder (SDiv + SRem, UDiv + URem) of the accumulator
+//    by the divisor, then written to rax and rdx. This is only done when the block shows that rdx
+//    is the sign extension of the accumulator (cdq / cqo / cwd right before idiv) or zero (before
+//    div), so the dividend is the accumulator alone. Any other division, a real rdx:rax one
+//    included, and the 8-bit forms are not lifted (Op::Unknown).
 //  - Flags are lazy. Nothing materializes ZF/SF/CF/OF. An instruction that sets flags says so
 //    in `Inst::flags`; a consumer (Br, SetCC, CMov) is resolved to a comparison on demand with
 //    resolveCondition(), which looks back to the instruction that produced the flags.
@@ -30,6 +35,7 @@ enum class Op : std::uint8_t {
     Lea,      // dst = address of a  a is a Mem operand
     Add, Sub, Mul, And, Or, Xor,  // dst = a op b
     Shl, Shr, Sar,                // dst = a shifted by b
+    SDiv, UDiv, SRem, URem,       // dst = a / b, a % b, signed or unsigned (idiv / div, see below)
     Neg, Not,                     // dst = -a, ~a
     ZExt, SExt, Trunc,            // dst = a, widened (zero / sign) or narrowed to dst's width
     Cmp,      // flags = a - b        (no destination)
@@ -114,11 +120,19 @@ struct Block {
     std::optional<std::uint64_t> fallthrough;  // start of the block that follows, if control can get there
 };
 
+// What a function takes, as far as the code shows (Windows x64 convention).
+struct Signature {
+    std::uint8_t regArgs = 0;                  // bit n: argument n+1 (rcx, rdx, r8, r9) is read before it is written
+    std::vector<std::int64_t> stackArgs;       // sorted offsets from rsp at entry (>= 0x28) that are read
+};
+
 struct Function {
     std::uint64_t entry = 0;
     std::string name;
     std::vector<Block> blocks;                 // sorted by start; the first one is the entry
     std::uint32_t tempCount = 0;
+    Signature signature;
+    std::uint64_t nextEntry = 0;               // start of the next known function (0 = none); the code was cut there
 };
 
 // The result of resolving a flag consumer: "lhs rel rhs".
@@ -141,6 +155,11 @@ struct Condition {
 // is in another block, does not model the flags the condition needs, or one of its operands was
 // overwritten before the consumer.
 Condition resolveCondition(const Block& block, std::size_t index);
+
+// Finds the arguments of `f`: argument registers read before they are written on some path from
+// the entry, and stack slots above the shadow space that are read. Only a lower bound: an argument
+// the function ignores, or one passed on to a callee unchanged, cannot be seen.
+Signature recoverSignature(const Function& f);
 
 // --- printing ---
 

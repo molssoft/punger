@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+
 #include "key.h"
 
 namespace console {
@@ -12,6 +14,9 @@ int width();
 
 // Current console height in rows (30 if it cannot be determined).
 int height();
+
+// The folder punger.exe is in (empty if it cannot be determined).
+std::filesystem::path executableDir();
 
 // Block until a key is pressed and translate it to a Key.
 Key readKey();

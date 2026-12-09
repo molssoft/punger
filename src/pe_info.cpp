@@ -312,6 +312,15 @@ std::string PeInfo::describe() const {
     return t;
 }
 
+std::optional<std::uint32_t> PeInfo::fileOffsetToRva(std::uint64_t offset) const {
+    for (const SectionInfo& s : sections_) {
+        if (offset >= s.rawOffset && offset - s.rawOffset < s.rawSize) {
+            return static_cast<std::uint32_t>(s.virtualAddress + (offset - s.rawOffset));
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<std::uint64_t> PeInfo::rvaToFileOffset(std::uint32_t rva) const {
     for (const SectionInfo& s : sections_) {
         if (rva >= s.virtualAddress && rva - s.virtualAddress < s.rawSize) {

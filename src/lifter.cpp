@@ -65,9 +65,10 @@ Cond condOf(ZydisMnemonic m) {
 // instruction uses something that is not modelled.
 class Lowerer {
 public:
+    // `before`: the IR of the block so far, which lets a division check where rdx came from.
     Lowerer(const ZydisDecodedInstruction& insn, const ZydisDecodedOperand* ops, std::uint64_t va, ir::Function& fn,
-            std::function<bool(std::uint64_t)> isExternal)
-        : insn_(insn), ops_(ops), va_(va), fn_(fn), isExternal_(std::move(isExternal)) {}
+            std::function<bool(std::uint64_t)> isExternal, const std::vector<Inst>* before = nullptr)
+        : insn_(insn), ops_(ops), va_(va), fn_(fn), isExternal_(std::move(isExternal)), before_(before) {}
 
     std::vector<Inst> out;
 
@@ -106,6 +107,9 @@ private:
     bool lowerShift(Op op);
     bool lowerExtend(Op op);
     bool lowerBranch(bool isCall);
+    bool lowerDivide(Op quotient, Op remainder);
+    bool signToRdx(unsigned size);
+    bool extendAccumulator(unsigned size);
 
     static Operand rsp() { return Operand::makeReg(kRsp, 8); }
     static Operand stackTop() {
@@ -119,6 +123,9 @@ private:
     std::uint64_t va_;
     ir::Function& fn_;
     std::function<bool(std::uint64_t)> isExternal_;
+    const std::vector<Inst>* before_;
+
+    bool highHalfIsExtension(bool isSigned, unsigned size) const;
 };
 
 bool Lowerer::convReg(ZydisRegister r, Operand& o) const {
@@ -128,8 +135,13 @@ bool Lowerer::convReg(ZydisRegister r, Operand& o) const {
                 o = Operand::makeReg(static_cast<std::uint8_t>(r - ZYDIS_REGISTER_AH), 1, true);
                 return true;
             }
-            o = Operand::makeReg(static_cast<std::uint8_t>(ZydisRegisterGetId(r)), 1);
-            return true;
+            {
+                // Zydis lists the byte registers as al cl dl bl ah ch dh bh spl bpl sil dil r8b ..., so
+                // from spl on the position is 4 more than the register number the hardware uses.
+                const int pos = static_cast<int>(r - ZYDIS_REGISTER_AL);
+                o = Operand::makeReg(static_cast<std::uint8_t>(pos >= 8 ? pos - 4 : pos), 1);
+                return true;
+            }
         case ZYDIS_REGCLASS_GPR16:
             o = Operand::makeReg(static_cast<std::uint8_t>(ZydisRegisterGetId(r)), 2);
             return true;
@@ -260,6 +272,65 @@ bool Lowerer::lowerExtend(Op op) {
     return true;
 }
 
+// True if, in the block so far, rdx is known to be the sign extension of the accumulator (signed) or
+// zero (unsigned): the last thing to touch rdx (and, when signed, rax) is a cdq / cqo / cwd or a zeroing.
+// Anything else, a call or an instruction that is not lifted included, makes it unknown.
+bool Lowerer::highHalfIsExtension(bool isSigned, unsigned size) const {
+    if (!before_) return false;
+    for (auto it = before_->rbegin(); it != before_->rend(); ++it) {
+        const Inst& p = *it;
+        if (p.op == Op::Call || p.op == Op::Unknown) return false;
+        const bool writesRdx = p.dst.kind == Operand::Kind::Reg && p.dst.reg == 2;
+        const bool writesRax = p.dst.kind == Operand::Kind::Reg && p.dst.reg == 0;
+        if (writesRdx) {
+            if (isSigned) {  // edx = eax >>s 31 (rdx = rax >>s 63, dx = ax >>s 15)
+                return p.op == Op::Sar && p.dst.size == size && p.a.kind == Operand::Kind::Reg && p.a.reg == 0 &&
+                       p.a.size == size && p.b.kind == Operand::Kind::Imm &&
+                       p.b.imm == static_cast<std::int64_t>(size * 8 - 1);
+            }
+            if (p.dst.size < size) return false;  // a partial write leaves the rest of rdx as it was
+            const bool movZero = p.op == Op::Mov && p.a.kind == Operand::Kind::Imm && p.a.imm == 0;
+            const bool xorSelf = p.op == Op::Xor && p.a.kind == Operand::Kind::Reg && p.b.kind == Operand::Kind::Reg &&
+                                 p.a.reg == 2 && p.b.reg == 2;
+            return movZero || xorSelf;
+        }
+        if (writesRax && isSigned) return false;  // rax changed after the sign was taken
+    }
+    return false;
+}
+
+// idiv / div r/m: rax = rax / x, rdx = rax % x (see the note in ir.h on the dividend).
+bool Lowerer::lowerDivide(Op quotient, Op remainder) {
+    const unsigned sz = ops_[0].size / 8;
+    if (sz != 2 && sz != 4 && sz != 8) return false;  // 8-bit: ax / x, not lifted
+    if (!highHalfIsExtension(quotient == Op::SDiv, sz)) return false;  // a wider dividend is not modelled
+    Operand x;
+    if (!conv(ops_[0], sz, x)) return false;
+    x = val(x);
+    const Operand acc = Operand::makeReg(0, static_cast<std::uint8_t>(sz));
+    const Operand rem = Operand::makeReg(2, static_cast<std::uint8_t>(sz));
+    const Operand q = temp(sz), r = temp(sz);
+    add(quotient, q, acc, x, FlagEffect::Clobber);  // the flags are undefined after a division
+    add(remainder, r, acc, x);
+    add(Op::Mov, acc, q);
+    add(Op::Mov, rem, r);
+    return true;
+}
+
+// cwd / cdq / cqo: rdx = the sign of the accumulator, all ones or zero.
+bool Lowerer::signToRdx(unsigned size) {
+    add(Op::Sar, Operand::makeReg(2, static_cast<std::uint8_t>(size)),
+        Operand::makeReg(0, static_cast<std::uint8_t>(size)), Operand::makeImm(size * 8 - 1, 1));
+    return true;
+}
+
+// cbw / cwde / cdqe: the accumulator's lower half, sign extended to `size` bytes.
+bool Lowerer::extendAccumulator(unsigned size) {
+    add(Op::SExt, Operand::makeReg(0, static_cast<std::uint8_t>(size)),
+        Operand::makeReg(0, static_cast<std::uint8_t>(size / 2)));
+    return true;
+}
+
 // call / jmp (jcc is handled by the caller)
 bool Lowerer::lowerBranch(bool isCall) {
     std::uint64_t target = 0;
@@ -368,6 +439,16 @@ bool Lowerer::lower() {
             }
             return false;  // one-operand form: implicit rdx:rax
         }
+        case ZYDIS_MNEMONIC_IDIV: return lowerDivide(Op::SDiv, Op::SRem);
+        case ZYDIS_MNEMONIC_DIV: return lowerDivide(Op::UDiv, Op::URem);
+        // Sign of the accumulator into rdx: edx = eax >>s 31.
+        case ZYDIS_MNEMONIC_CWD: return signToRdx(2);
+        case ZYDIS_MNEMONIC_CDQ: return signToRdx(4);
+        case ZYDIS_MNEMONIC_CQO: return signToRdx(8);
+        // Sign extension within the accumulator: ax = sext(al), eax = sext(ax), rax = sext(eax).
+        case ZYDIS_MNEMONIC_CBW: return extendAccumulator(2);
+        case ZYDIS_MNEMONIC_CWDE: return extendAccumulator(4);
+        case ZYDIS_MNEMONIC_CDQE: return extendAccumulator(8);
         case ZYDIS_MNEMONIC_CMP:
         case ZYDIS_MNEMONIC_TEST: {
             const unsigned sz = ops_[0].size / 8;
@@ -450,7 +531,12 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
     std::set<std::uint32_t> leaders{entry};
 
     // A jump to another function's start is a tail call, not part of this function.
-    auto isTailCall = [&](std::uint32_t rva) { return rva != entry && analysis_.functionAt(rva) != nullptr; };
+    // A function does not run past the start of the next one, so a jump there or beyond is external too.
+    const auto nextFn = analysis_.functions().upper_bound(entry);
+    const std::uint32_t limit = nextFn == analysis_.functions().end() ? 0xFFFFFFFFu : nextFn->first;
+    auto isTailCall = [&](std::uint32_t rva) {
+        return rva != entry && (analysis_.functionAt(rva) != nullptr || rva >= limit);
+    };
     auto toRva = [&](std::uint64_t va, std::uint32_t& rva) {
         if (va < imageBase_ || va - imageBase_ > 0xFFFFFFFFull) return false;
         rva = static_cast<std::uint32_t>(va - imageBase_);
@@ -462,7 +548,7 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
     while (!work.empty()) {
         std::uint32_t rva = work.back();
         work.pop_back();
-        while (!insns.count(rva)) {
+        while (!insns.count(rva) && rva < limit) {
             const auto code = disassembly_.codeAt(rva);
             if (code.empty()) break;
             Decoded d;
@@ -491,11 +577,12 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
 
     ir::Function fn;
     fn.entry = imageBase_ + entry;
+    if (nextFn != analysis_.functions().end()) fn.nextEntry = imageBase_ + nextFn->first;
     if (const Function* known = analysis_.functionAt(entry); known && !known->name.empty()) {
         fn.name = known->name;
     } else {
         char sub[24];
-        std::snprintf(sub, sizeof sub, "sub_%X", entry);
+        std::snprintf(sub, sizeof sub, "sub_%08X", entry);
         fn.name = sub;
     }
 
@@ -513,7 +600,7 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
         while (true) {
             const Decoded& d = insns.at(rva);
             const std::uint64_t va = imageBase_ + rva;
-            Lowerer lowerer(d.insn, d.ops, va, fn, isExternal);
+            Lowerer lowerer(d.insn, d.ops, va, fn, isExternal, &block.insts);
             if (lowerer.lower() && !lowerer.out.empty()) {
                 for (Inst& in : lowerer.out) block.insts.push_back(std::move(in));
             } else {
@@ -544,5 +631,6 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
         }
         fn.blocks.push_back(std::move(block));
     }
+    fn.signature = ir::recoverSignature(fn);
     return fn;
 }

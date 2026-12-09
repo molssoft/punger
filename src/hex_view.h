@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -28,6 +29,7 @@ class Disassembly;
 // columns. In the other columns the instruction under the cursor is underlined.
 //   Enter            on a call or jump with a constant target: move the cursor to the target
 //   Backspace        go back to where the last followed branch started (the trail of Enters)
+//   I                call the IR handler (see onIr) with the cursor position
 //   Escape           close
 class HexView : public View {
 public:
@@ -51,6 +53,10 @@ public:
                                  Pane active = Pane::Hex,
                                  const std::string& disasm = {},
                                  std::size_t spanFrom = 0, std::size_t spanTo = 0);
+
+    // Called with the file offset of the cursor when I is pressed. The handler decides whether
+    // there is anything to show there (the view neither knows nor cares). May be empty.
+    std::function<void(std::uint64_t offset)> onIr;
 
 protected:
     void onShow() override;

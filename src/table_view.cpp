@@ -237,6 +237,7 @@ void TableView::onShow() {
                 case Key::Left:
                 case Key::Right:
                 case Key::Tab:
+                case Key::I:
                 case Key::Other:
                     continue;
             }

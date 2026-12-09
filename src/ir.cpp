@@ -122,6 +122,10 @@ const char* toString(Op op) {
         case Op::Shl: return "shl";
         case Op::Shr: return "shr";
         case Op::Sar: return "sar";
+        case Op::SDiv: return "sdiv";
+        case Op::UDiv: return "udiv";
+        case Op::SRem: return "srem";
+        case Op::URem: return "urem";
         case Op::Neg: return "neg";
         case Op::Not: return "not";
         case Op::ZExt: return "zext";
@@ -325,6 +329,10 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
         case Op::Shl: return binary("<<");
         case Op::Shr: return binary(">>");
         case Op::Sar: return binary(">>s");
+        case Op::SDiv: return binary("/s");
+        case Op::UDiv: return binary("/u");
+        case Op::SRem: return binary("%s");
+        case Op::URem: return binary("%u");
         case Op::Neg: return d + " = -" + a;
         case Op::Not: return d + " = ~" + a;
         case Op::ZExt: return d + " = zext(" + a + ")";
@@ -361,6 +369,24 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
 
 std::string toString(const Function& f, const Namer& namer) {
     std::string out = (f.name.empty() ? "function" : f.name) + " @ " + hex(f.entry) + "\n";
+    {
+        static const char* const kRegs[4] = {"rcx", "rdx", "r8", "r9"};
+        int highest = -1;
+        for (int i = 0; i < 4; ++i)
+            if (f.signature.regArgs >> i & 1) highest = i;
+        if (!f.signature.stackArgs.empty()) highest = 3;  // a stack argument means all four registers are taken
+        std::string args;
+        for (int i = 0; i <= highest; ++i) {
+            if (!args.empty()) args += ' ';
+            args += kRegs[i];
+            if (!(f.signature.regArgs >> i & 1)) args += "(unused)";
+        }
+        for (const std::int64_t off : f.signature.stackArgs) {
+            if (!args.empty()) args += ' ';
+            args += "[entry_rsp+" + hex(static_cast<std::uint64_t>(off)) + "]";
+        }
+        out += "; args: " + (args.empty() ? std::string("none") : args) + "\n";
+    }
     for (const Block& b : f.blocks) {
         out += loc(b.start) + ":\n";
         for (std::size_t i = 0; i < b.insts.size(); ++i) {
@@ -373,6 +399,10 @@ std::string toString(const Function& f, const Namer& namer) {
             out += std::string("  ") + (br ? "else goto " : "(falls into ") + loc(*b.fallthrough) + (br ? "" : ")") + "\n";
         }
         out += "\n";
+    }
+    if (f.nextEntry) {
+        const std::string name = namer ? namer(f.nextEntry) : std::string();
+        out += "; next sub: " + (name.empty() ? std::string("?") : name) + " @ " + hex(f.nextEntry) + "\n";
     }
     return out;
 }

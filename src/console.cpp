@@ -9,6 +9,13 @@
 
 namespace console {
 
+std::filesystem::path executableDir() {
+    wchar_t buf[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof buf / sizeof buf[0]));
+    if (n == 0 || n >= sizeof buf / sizeof buf[0]) return {};
+    return std::filesystem::path(buf).parent_path();
+}
+
 namespace {
 DWORD g_originalInputMode = 0;
 bool g_inputModeSaved = false;
@@ -79,6 +86,7 @@ Key readKey() {
             case VK_NEXT: return Key::PageDown;
             case VK_HOME: return Key::Home;
             case VK_END: return Key::End;
+            case 'I': return Key::I;
             case VK_SHIFT: case VK_CONTROL: case VK_MENU: case VK_CAPITAL: case VK_NUMLOCK: case VK_SCROLL:
                 continue;  // modifiers alone are not keys
             default: return Key::Other;
