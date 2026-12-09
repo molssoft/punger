@@ -318,14 +318,21 @@ int main() {
                     std::size_t written = 0, skipped = 0, failed = 0, done = 0;
                     const std::size_t total = analysis.functions().size();
                     std::ostream& out_ = terminal.out();
+                    // The log is flushed before each step, so after a crash its last line names the function
+                    // (and the stage) that was being worked on.
+                    const std::filesystem::path logPath = dir / "export.log";
+                    std::ofstream log(logPath, std::ios::trunc);
+                    std::string current;
                     auto progress = [&] {
                         out_ << "\x1b[2K\rExporting " << what << ": " << done << " / " << total << " (" << written
-                             << " written, " << skipped << " skipped)" << std::flush;
+                             << " written, " << skipped << " skipped) " << current << std::flush;
                     };
                     out_ << '\n';
                     progress();
                     for (const auto& [rva, f] : analysis.functions()) {
+                        current = hex8(rva);
                         if (done++ % 16 == 0) progress();
+                        log << current << " lift" << std::endl;
                         const auto fn = lifter.lift(rva);
                         if (!fn) {
                             ++skipped;  // no code at the start (e.g. forwarders, undiscovered code)
@@ -334,23 +341,37 @@ int main() {
                         std::string name = f.name.empty() ? "sub_" + hex8(rva) : f.name;
                         for (char& c : name)
                             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != '-') c = '_';
+                        log << current << " render " << name << std::endl;
+                        std::string text;
+                        try {
+                            text = render(*fn, namer);
+                        } catch (const std::exception& e) {
+                            log << current << " exception: " << e.what() << std::endl;
+                            ++failed;
+                            continue;
+                        }
+                        log << current << " write" << std::endl;
                         std::ofstream out(dir / (hex8(rva) + "_" + name + ext), std::ios::binary);
-                        out << render(*fn, namer);
+                        out << text;
                         if (out) ++written; else ++failed;
                     }
+                    current.clear();
+                    log << "done" << std::endl;
                     progress();
                     out_ << '\n';
                     std::string text = "Wrote " + std::to_string(written) + " functions to\n" + toUtf8(dir) + "\n";
                     if (removed) text += std::to_string(removed) + " files of an earlier export removed\n";
+                    text += "Log: " + toUtf8(logPath) + "\n";
                     if (skipped) text += std::to_string(skipped) + " skipped (no code to lift)\n";
-                    if (failed) text += std::to_string(failed) + " could not be written\n";
+                    if (failed) text += std::to_string(failed) + " failed (see export.log)\n";
                     MessageView(terminal, text).show();
                 };
-                menu.add("Export IR code", [&] {
+                // exportFunctions is local to this block, which is gone when the entry runs: capture it by copy.
+                menu.add("Export IR code", [&, exportFunctions] {
                     exportFunctions("IR", "_ir", ".txt",
                                     [](const ir::Function& fn, const ir::Namer& namer) { return ir::toString(fn, namer); });
                 });
-                menu.add("Export C code", [&] {
+                menu.add("Export C code", [&, exportFunctions] {
                     exportFunctions("C", "_c", ".c", [](const ir::Function& fn, const ir::Namer& namer) {
                         return ccode::toString(ccode::build(fn, namer));
                     });
