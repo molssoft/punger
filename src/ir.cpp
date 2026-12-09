@@ -283,10 +283,19 @@ Condition resolveCondition(const Block& block, std::size_t index) {
             break;
         case FlagEffect::Logic:
         case FlagEffect::Result:
-        case FlagEffect::ResultKeepCF:
+        case FlagEffect::ZeroSign:
             lhs = p.dst;
             shape = Shape::Zero;
             break;
+        case FlagEffect::Clobber:
+            // bsf / bsr set ZF when the source was zero (and leave dst alone).
+            if (p.op == Op::Intrinsic && (p.text == "bsf" || p.text == "bsr") && (cond == Cond::E || cond == Cond::NE) &&
+                !sameVariable(p.dst, p.a)) {
+                lhs = p.a;
+                shape = Shape::Zero;
+                break;
+            }
+            return unknown;
         default:
             return unknown;
     }
@@ -383,7 +392,7 @@ Condition resolveCondition(const Block& block, std::size_t index) {
                 case Cond::NS: return make(Rel::SGe);
                 default: break;
             }
-            if (p.flags == FlagEffect::Result || p.flags == FlagEffect::ResultKeepCF) return unknown;
+            if (p.flags == FlagEffect::Result || p.flags == FlagEffect::ZeroSign) return unknown;
             switch (cond) {
                 case Cond::L: return make(Rel::SLt);
                 case Cond::GE: return make(Rel::SGe);

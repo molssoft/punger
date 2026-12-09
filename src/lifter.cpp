@@ -266,11 +266,14 @@ bool Lowerer::lowerShift(Op op) {
     const unsigned sz = ops_[0].size / 8;
     Operand d, count;
     if (!conv(ops_[0], sz, d) || !conv(ops_[1], 1, count)) return false;
+    // A shift by a non-zero constant sets ZF and SF from the result; by cl it may leave the flags alone.
+    const bool constCount = count.kind == Operand::Kind::Imm && (count.imm & (sz == 8 ? 63 : 31)) != 0;
+    const FlagEffect flags = constCount ? FlagEffect::ZeroSign : FlagEffect::Clobber;
     if (d.kind == Operand::Kind::Reg) {
-        add(op, d, d, count, FlagEffect::Clobber);
+        add(op, d, d, count, flags);
     } else if (d.kind == Operand::Kind::Mem) {
         const Operand t = val(d);
-        add(op, t, t, count, FlagEffect::Clobber);
+        add(op, t, t, count, flags);
         add(Op::Store, d, t);
     } else {
         return false;
@@ -675,8 +678,8 @@ bool Lowerer::lower() {
         case ZYDIS_MNEMONIC_AND: return lowerAlu(Op::And, FlagEffect::Logic);
         case ZYDIS_MNEMONIC_OR: return lowerAlu(Op::Or, FlagEffect::Logic);
         case ZYDIS_MNEMONIC_XOR: return lowerAlu(Op::Xor, FlagEffect::Logic);
-        case ZYDIS_MNEMONIC_INC: return lowerUnary(Op::Add, FlagEffect::ResultKeepCF);
-        case ZYDIS_MNEMONIC_DEC: return lowerUnary(Op::Sub, FlagEffect::ResultKeepCF);
+        case ZYDIS_MNEMONIC_INC: return lowerUnary(Op::Add, FlagEffect::ZeroSign);
+        case ZYDIS_MNEMONIC_DEC: return lowerUnary(Op::Sub, FlagEffect::ZeroSign);
         case ZYDIS_MNEMONIC_NEG: return lowerUnary(Op::Neg, FlagEffect::Result);
         case ZYDIS_MNEMONIC_NOT: return lowerUnary(Op::Not, FlagEffect::None);
         case ZYDIS_MNEMONIC_SHL: return lowerShift(Op::Shl);

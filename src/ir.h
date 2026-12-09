@@ -75,7 +75,7 @@ enum class FlagEffect : std::uint8_t {
     FCompare, // ZF, PF, CF describe the floating point comparison a ? b (FCmp)
     Logic,    // flags describe the result, CF = OF = 0         (and, or, xor)
     Result,   // ZF and SF describe the result; add and sub also give CF / OF as for a compare / carry (add, sub, neg)
-    ResultKeepCF,  // as Result, but CF is left as it was (inc, dec)
+    ZeroSign, // ZF and SF describe the result; nothing else is modelled (inc, dec, shifts by a non-zero count)
     Clobber,  // flags are changed in a way that is not modelled (shifts, mul, calls, ...)
 };
 
