@@ -16,7 +16,7 @@
 //  - Registers are the 16 general purpose registers. An operand names a register and a width;
 //    x64 partial-write rules are part of the operand's meaning: a write of 32 bits zero-extends
 //    into the full register, a write of 8 or 16 bits keeps the rest. Reads truncate.
-//  - Memory operands only appear in Load, Store, Lea, Call and JmpInd. Everything else works on
+//  - Memory operands only appear in Load, Store, Lea, Call, JmpInd and Intrinsic. Everything else works on
 //    registers, temporaries and immediates.
 //  - idiv / div become a quotient and a remainder (SDiv + SRem, UDiv + URem) of the accumulator
 //    by the divisor, then written to rax and rdx. This is only done when the block shows that rdx
@@ -35,6 +35,8 @@ enum class Op : std::uint8_t {
     Lea,      // dst = address of a  a is a Mem operand
     Add, Sub, Mul, And, Or, Xor,  // dst = a op b
     Shl, Shr, Sar,                // dst = a shifted by b
+    Rol, Ror,                     // dst = a rotated by b
+    Adc, Sbb,                     // dst = a + b + CF, a - b - CF (the carry is not modelled)
     SDiv, UDiv, SRem, URem,       // dst = a / b, a % b, signed or unsigned (idiv / div, see below)
     Neg, Not,                     // dst = -a, ~a
     ZExt, SExt, Trunc,            // dst = a, widened (zero / sign) or narrowed to dst's width
@@ -49,6 +51,9 @@ enum class Op : std::uint8_t {
     Ret,
     Trap,     // int3 / ud2 / hlt: execution does not continue
     Nop,
+    Intrinsic, // dst = text(a, b): cpuid, xgetbv, rdtsc, cmpxchg, rep stos / movs; the operands may be absent.
+              // Without a dst it clobbers the argument registers and memory; with one (cmpxchg) dst is
+              // also read (the comparand), and `a` may be a Mem operand.
     Unknown,  // not lifted; `text` holds the original instruction
 };
 
@@ -75,11 +80,11 @@ struct MemRef {
 };
 
 struct Operand {
-    enum class Kind : std::uint8_t { None, Reg, Imm, Temp, Mem };
+    enum class Kind : std::uint8_t { None, Reg, Imm, Temp, Mem, Xmm };
     Kind kind = Kind::None;
     std::uint8_t size = 0;   // bytes: 1, 2, 4 or 8
     bool high8 = false;      // Reg only: ah, ch, dh, bh
-    std::uint8_t reg = 0;    // Reg: 0 = rax, 1 = rcx, 2 = rdx, 3 = rbx, 4 = rsp, 5 = rbp, 6 = rsi, 7 = rdi, 8..15 = r8..r15
+    std::uint8_t reg = 0;    // Xmm: register number, size is 16. Reg: 0 = rax, 1 = rcx, 2 = rdx, 3 = rbx, 4 = rsp, 5 = rbp, 6 = rsi, 7 = rdi, 8..15 = r8..r15
     std::uint32_t temp = 0;  // Temp: number
     std::int64_t imm = 0;    // Imm: the value, sign-extended from `size`
     MemRef mem;              // Mem
@@ -92,6 +97,9 @@ struct Operand {
     }
     static Operand makeTemp(std::uint32_t n, std::uint8_t size) {
         Operand o; o.kind = Kind::Temp; o.temp = n; o.size = size; return o;
+    }
+    static Operand makeXmm(std::uint8_t n) {
+        Operand o; o.kind = Kind::Xmm; o.reg = n; o.size = 16; return o;
     }
     static Operand makeMem(const MemRef& m, std::uint8_t size) {
         Operand o; o.kind = Kind::Mem; o.mem = m; o.size = size; return o;

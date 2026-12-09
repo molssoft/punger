@@ -106,6 +106,10 @@ private:
     bool lowerUnary(Op op, FlagEffect flags);
     bool lowerShift(Op op);
     bool lowerExtend(Op op);
+    bool lowerBitTest(Op op);
+    bool lowerExchange();
+    bool lowerVectorMove();
+    bool intrinsic(const char* name, Operand dst = {}, Operand a = {}, Operand b = {});
     bool lowerBranch(bool isCall);
     bool lowerDivide(Op quotient, Op remainder);
     bool signToRdx(unsigned size);
@@ -151,8 +155,11 @@ bool Lowerer::convReg(ZydisRegister r, Operand& o) const {
         case ZYDIS_REGCLASS_GPR64:
             o = Operand::makeReg(static_cast<std::uint8_t>(ZydisRegisterGetId(r)), 8);
             return true;
+        case ZYDIS_REGCLASS_XMM:
+            o = Operand::makeXmm(static_cast<std::uint8_t>(ZydisRegisterGetId(r)));
+            return true;
         default:
-            return false;  // vector, x87, segment, control registers, ...
+            return false;  // x87, segment, control registers, ymm, ...
     }
 }
 
@@ -269,6 +276,73 @@ bool Lowerer::lowerExtend(Op op) {
     if (d.kind != Operand::Kind::Reg) return false;
     s = val(s);
     add(s.size == d.size ? Op::Mov : op, d, s);
+    return true;
+}
+
+// btr / bts / btc with an immediate bit: clear / set / flip that bit. (CF, the old bit, is not modelled.)
+bool Lowerer::lowerBitTest(Op op) {
+    const unsigned sz = ops_[0].size / 8;
+    if ((sz != 4 && sz != 8) || ops_[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+    Operand d;
+    if (!conv(ops_[0], sz, d)) return false;
+    const std::uint64_t bit = std::uint64_t{1} << (ops_[1].imm.value.u % (sz * 8));
+    const Operand mask = Operand::makeImm(signExtend(op == Op::And ? ~bit : bit, sz), static_cast<std::uint8_t>(sz));
+    if (d.kind == Operand::Kind::Reg) {
+        add(op, d, d, mask, FlagEffect::Clobber);
+    } else if (d.kind == Operand::Kind::Mem) {
+        const Operand t = val(d);
+        add(op, t, t, mask, FlagEffect::Clobber);
+        add(Op::Store, d, t);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// xchg: swaps through a temporary. (With a memory operand the swap is atomic in the machine code; that is lost.)
+bool Lowerer::lowerExchange() {
+    const unsigned sz = ops_[0].size / 8;
+    Operand x, y;
+    if (!conv(ops_[0], sz, x) || !conv(ops_[1], sz, y)) return false;
+    if (x.kind == Operand::Kind::Mem) std::swap(x, y);  // x is now the register
+    if (x.kind != Operand::Kind::Reg) return false;
+    const Operand t = temp(sz);
+    if (y.kind == Operand::Kind::Mem) {
+        add(Op::Load, t, y);
+        add(Op::Store, y, x);
+    } else if (y.kind == Operand::Kind::Reg) {
+        add(Op::Mov, t, y);
+        add(Op::Mov, y, x);
+    } else {
+        return false;
+    }
+    add(Op::Mov, x, t);
+    return true;
+}
+
+// movups / movaps / movdqu / movdqa between xmm registers and memory, xorps / pxor of a register with itself.
+bool Lowerer::lowerVectorMove() {
+    Operand d, s;
+    if (!conv(ops_[0], 16, d) || !conv(ops_[1], 16, s)) return false;
+    const ZydisMnemonic m = insn_.mnemonic;
+    if (m == ZYDIS_MNEMONIC_XORPS || m == ZYDIS_MNEMONIC_XORPD || m == ZYDIS_MNEMONIC_PXOR) {
+        if (d.kind != Operand::Kind::Xmm || s.kind != Operand::Kind::Xmm || d.reg != s.reg) return false;
+        add(Op::Mov, d, Operand::makeImm(0, 16), {}, FlagEffect::None);
+        return true;
+    }
+    if (d.kind == Operand::Kind::Xmm) {
+        add(s.kind == Operand::Kind::Mem ? Op::Load : Op::Mov, d, s);
+    } else if (d.kind == Operand::Kind::Mem && s.kind == Operand::Kind::Xmm) {
+        add(Op::Store, d, s);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool Lowerer::intrinsic(const char* name, Operand dst, Operand a, Operand b) {
+    Inst& in = add(Op::Intrinsic, dst, a, b, FlagEffect::Clobber);
+    in.text = name;
     return true;
 }
 
@@ -422,6 +496,47 @@ bool Lowerer::lower() {
         case ZYDIS_MNEMONIC_SHL: return lowerShift(Op::Shl);
         case ZYDIS_MNEMONIC_SHR: return lowerShift(Op::Shr);
         case ZYDIS_MNEMONIC_SAR: return lowerShift(Op::Sar);
+        case ZYDIS_MNEMONIC_ROL: return lowerShift(Op::Rol);
+        case ZYDIS_MNEMONIC_ROR: return lowerShift(Op::Ror);
+        case ZYDIS_MNEMONIC_ADC: return lowerAlu(Op::Adc, FlagEffect::Clobber);
+        case ZYDIS_MNEMONIC_SBB: return lowerAlu(Op::Sbb, FlagEffect::Clobber);
+        case ZYDIS_MNEMONIC_BTR: return lowerBitTest(Op::And);
+        case ZYDIS_MNEMONIC_BTS: return lowerBitTest(Op::Or);
+        case ZYDIS_MNEMONIC_BTC: return lowerBitTest(Op::Xor);
+        case ZYDIS_MNEMONIC_XCHG: return lowerExchange();
+        case ZYDIS_MNEMONIC_MOVUPS:
+        case ZYDIS_MNEMONIC_MOVAPS:
+        case ZYDIS_MNEMONIC_MOVDQU:
+        case ZYDIS_MNEMONIC_MOVDQA:
+        case ZYDIS_MNEMONIC_XORPS:
+        case ZYDIS_MNEMONIC_XORPD:
+        case ZYDIS_MNEMONIC_PXOR: return lowerVectorMove();
+        case ZYDIS_MNEMONIC_CPUID: return intrinsic("cpuid");
+        case ZYDIS_MNEMONIC_XGETBV: return intrinsic("xgetbv");
+        case ZYDIS_MNEMONIC_RDTSC: return intrinsic("rdtsc");
+        case ZYDIS_MNEMONIC_CMPXCHG: {
+            const unsigned sz = ops_[0].size / 8;
+            Operand d, s;
+            if (!conv(ops_[0], sz, d) || !conv(ops_[1], sz, s) || d.kind != Operand::Kind::Mem ||
+                s.kind != Operand::Kind::Reg)
+                return false;
+            return intrinsic((insn_.attributes & ZYDIS_ATTRIB_HAS_LOCK) ? "lock cmpxchg" : "cmpxchg",
+                             Operand::makeReg(0, static_cast<std::uint8_t>(sz)), d, s);
+        }
+        case ZYDIS_MNEMONIC_STOSB: case ZYDIS_MNEMONIC_STOSW: case ZYDIS_MNEMONIC_STOSD: case ZYDIS_MNEMONIC_STOSQ:
+        case ZYDIS_MNEMONIC_MOVSB: case ZYDIS_MNEMONIC_MOVSW: case ZYDIS_MNEMONIC_MOVSD: case ZYDIS_MNEMONIC_MOVSQ: {
+            // (movsd is also an SSE instruction: the string form is the one with the rep prefix.)
+            if (!(insn_.attributes & ZYDIS_ATTRIB_HAS_REP) || insn_.meta.category != ZYDIS_CATEGORY_STRINGOP) return false;
+            const bool stos = m >= ZYDIS_MNEMONIC_STOSB && m <= ZYDIS_MNEMONIC_STOSQ;
+            const unsigned sz = ops_[0].size / 8;
+            static const char* const names[2][4] = {{"rep stosb", "rep stosw", "rep stosd", "rep stosq"},
+                                                    {"rep movsb", "rep movsw", "rep movsd", "rep movsq"}};
+            return intrinsic(names[stos ? 0 : 1][sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3]);
+        }
+        case ZYDIS_MNEMONIC_INT:
+            if (ops_[0].imm.value.u != 0x29) return false;  // __fastfail: does not return
+            add(Op::Trap);
+            return true;
         case ZYDIS_MNEMONIC_IMUL: {
             const unsigned sz = ops_[0].size / 8;
             Operand d, a, b;
@@ -505,10 +620,11 @@ bool Lowerer::lower() {
     }
 }
 
-bool endsFlow(const ZydisDecodedInstruction& insn) {
+bool endsFlow(const ZydisDecodedInstruction& insn, const ZydisDecodedOperand* ops) {
     return insn.meta.category == ZYDIS_CATEGORY_RET || insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
            insn.mnemonic == ZYDIS_MNEMONIC_INT3 || insn.mnemonic == ZYDIS_MNEMONIC_HLT ||
-           insn.mnemonic == ZYDIS_MNEMONIC_UD2;
+           insn.mnemonic == ZYDIS_MNEMONIC_UD2 ||
+           (insn.mnemonic == ZYDIS_MNEMONIC_INT && ops[0].imm.value.u == 0x29);
 }
 
 bool endsBlock(Op op) { return op == Op::Jmp || op == Op::JmpInd || op == Op::Ret || op == Op::Trap; }
@@ -570,7 +686,7 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
                 }
                 if (cat == ZYDIS_CATEGORY_COND_BR) leaders.insert(rva + dd.insn.length);
             }
-            if (endsFlow(dd.insn)) break;
+            if (endsFlow(dd.insn, dd.ops)) break;
             rva += dd.insn.length;
         }
     }

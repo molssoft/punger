@@ -1,5 +1,6 @@
 #include "ir.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace ir {
@@ -47,6 +48,7 @@ const char* sizePrefix(std::uint8_t size) {
         case 2: return "u16";
         case 4: return "u32";
         case 8: return "u64";
+        case 16: return "u128";
         default: return "u?";
     }
 }
@@ -80,6 +82,7 @@ std::string memText(const MemRef& m, std::uint8_t size, bool withSize) {
 bool sameVariable(const Operand& x, const Operand& y) {
     if (x.kind != y.kind) return false;
     if (x.kind == Operand::Kind::Reg) return x.reg == y.reg && x.size == y.size && x.high8 == y.high8;
+    if (x.kind == Operand::Kind::Xmm) return x.reg == y.reg;
     if (x.kind == Operand::Kind::Temp) return x.temp == y.temp;
     return false;
 }
@@ -87,6 +90,7 @@ bool sameVariable(const Operand& x, const Operand& y) {
 // True if `inst` may change register `reg` (any width).
 bool writesReg(const Inst& inst, std::uint8_t reg) {
     if (inst.op == Op::Unknown || inst.op == Op::Call) return true;
+    if (inst.op == Op::Intrinsic && inst.dst.isNone()) return true;
     if (inst.op == Op::Store || inst.op == Op::Cmp || inst.op == Op::Test) return false;
     return inst.dst.kind == Operand::Kind::Reg && inst.dst.reg == reg;
 }
@@ -122,6 +126,10 @@ const char* toString(Op op) {
         case Op::Shl: return "shl";
         case Op::Shr: return "shr";
         case Op::Sar: return "sar";
+        case Op::Rol: return "rol";
+        case Op::Ror: return "ror";
+        case Op::Adc: return "adc";
+        case Op::Sbb: return "sbb";
         case Op::SDiv: return "sdiv";
         case Op::UDiv: return "udiv";
         case Op::SRem: return "srem";
@@ -142,6 +150,7 @@ const char* toString(Op op) {
         case Op::Ret: return "ret";
         case Op::Trap: return "trap";
         case Op::Nop: return "nop";
+        case Op::Intrinsic: return "intrinsic";
         case Op::Unknown: return "unknown";
     }
     return "?";
@@ -177,6 +186,7 @@ std::string toString(const Operand& o) {
         case Operand::Kind::Imm: return number(o.imm);
         case Operand::Kind::Temp: return "t" + std::to_string(o.temp);
         case Operand::Kind::Mem: return memText(o.mem, o.size, true);
+        case Operand::Kind::Xmm: return "xmm" + std::to_string(o.reg);
     }
     return "?";
 }
@@ -329,6 +339,10 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
         case Op::Shl: return binary("<<");
         case Op::Shr: return binary(">>");
         case Op::Sar: return binary(">>s");
+        case Op::Rol: return d + " = rol(" + a + ", " + b + ")";
+        case Op::Ror: return d + " = ror(" + a + ", " + b + ")";
+        case Op::Adc: return d + " = adc(" + a + ", " + b + ")";
+        case Op::Sbb: return d + " = sbb(" + a + ", " + b + ")";
         case Op::SDiv: return binary("/s");
         case Op::UDiv: return binary("/u");
         case Op::SRem: return binary("%s");
@@ -362,6 +376,13 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
         case Op::Ret: return "return";
         case Op::Trap: return "trap";
         case Op::Nop: return "nop";
+        case Op::Intrinsic: {
+            std::string name = in.text;
+            std::replace(name.begin(), name.end(), ' ', '_');
+            std::string args = a;
+            if (!b.empty()) args += (args.empty() ? "" : ", ") + b;
+            return (d.empty() ? "" : d + " = ") + name + "(" + args + ")";
+        }
         case Op::Unknown: return "?? " + in.text;
     }
     return "?";

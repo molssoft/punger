@@ -72,7 +72,7 @@ public:
                 write(in, s);
                 break;
             case Op::Add: case Op::Sub: case Op::Mul: case Op::And: case Op::Or: case Op::Xor:
-            case Op::Shl: case Op::Shr: case Op::Sar:
+            case Op::Shl: case Op::Shr: case Op::Sar: case Op::Rol: case Op::Ror: case Op::Adc: case Op::Sbb:
             case Op::SDiv: case Op::UDiv: case Op::SRem: case Op::URem:
                 // xor r, r and sub r, r zero the register without reading it.
                 if (!((in.op == Op::Xor || in.op == Op::Sub) && in.a.kind == Operand::Kind::Reg &&
@@ -99,6 +99,17 @@ public:
             case Op::Call:
                 read(in.a, s);
                 s.unwritten = 0;  // the argument registers are clobbered by the callee
+                break;
+            case Op::Intrinsic:
+                if (in.dst.isNone()) {  // cpuid, rep stos: implicit registers, assume the argument ones change
+                    s.unwritten = 0;
+                } else {                // cmpxchg: reads the comparand (dst), the memory and the source
+                    read(in.dst, s);
+                    read(in.a, s);
+                    noteStack(in.a, s);
+                    read(in.b, s);
+                    write(in, s);
+                }
                 break;
             case Op::Unknown:
                 // Not modelled: it may well write rdx (cqo, idiv), ecx (cpuid) and so on. Assuming it
