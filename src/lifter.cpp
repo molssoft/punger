@@ -1,0 +1,548 @@
+#include "lifter.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <vector>
+
+#include <Zydis/Zydis.h>
+
+#include "analysis.h"
+#include "disassembly.h"
+
+namespace {
+
+using ir::Block;
+using ir::Cond;
+using ir::FlagEffect;
+using ir::Inst;
+using ir::MemRef;
+using ir::Op;
+using ir::Operand;
+using ir::Seg;
+
+constexpr std::uint8_t kRsp = 4, kRbp = 5;
+
+std::int64_t signExtend(std::uint64_t v, unsigned size) {
+    if (size >= 8 || size == 0) return static_cast<std::int64_t>(v);
+    const unsigned bits = size * 8;
+    const std::uint64_t mask = (std::uint64_t{1} << bits) - 1;
+    v &= mask;
+    if (v & (std::uint64_t{1} << (bits - 1))) v |= ~mask;
+    return static_cast<std::int64_t>(v);
+}
+
+// The condition of a jcc / setcc / cmovcc mnemonic, Cond::None for anything else.
+Cond condOf(ZydisMnemonic m) {
+#define COND(suffix, cond)                      \
+    case ZYDIS_MNEMONIC_J##suffix:              \
+    case ZYDIS_MNEMONIC_SET##suffix:            \
+    case ZYDIS_MNEMONIC_CMOV##suffix: return Cond::cond;
+    switch (m) {
+        COND(O, O)
+        COND(NO, NO)
+        COND(B, B)
+        COND(NB, AE)
+        COND(Z, E)
+        COND(NZ, NE)
+        COND(BE, BE)
+        COND(NBE, A)
+        COND(S, S)
+        COND(NS, NS)
+        COND(P, P)
+        COND(NP, NP)
+        COND(L, L)
+        COND(NL, GE)
+        COND(LE, LE)
+        COND(NLE, G)
+        default: return Cond::None;
+    }
+#undef COND
+}
+
+// Translates one machine instruction. Returns false (and the caller discards `out`) if the
+// instruction uses something that is not modelled.
+class Lowerer {
+public:
+    Lowerer(const ZydisDecodedInstruction& insn, const ZydisDecodedOperand* ops, std::uint64_t va, ir::Function& fn,
+            std::function<bool(std::uint64_t)> isExternal)
+        : insn_(insn), ops_(ops), va_(va), fn_(fn), isExternal_(std::move(isExternal)) {}
+
+    std::vector<Inst> out;
+
+    bool lower();
+
+private:
+    Inst& add(Op op, Operand dst = {}, Operand a = {}, Operand b = {}, FlagEffect flags = FlagEffect::None) {
+        Inst in;
+        in.op = op;
+        in.dst = dst;
+        in.a = a;
+        in.b = b;
+        in.flags = flags;
+        in.addr = va_;
+        out.push_back(std::move(in));
+        return out.back();
+    }
+
+    Operand temp(unsigned size) { return Operand::makeTemp(fn_.tempCount++, static_cast<std::uint8_t>(size)); }
+
+    // Memory operands are read into a temporary first; anything else is used as it is.
+    Operand val(const Operand& o) {
+        if (o.kind != Operand::Kind::Mem) return o;
+        Operand t = temp(o.size);
+        add(Op::Load, t, o);
+        return t;
+    }
+
+    bool convReg(ZydisRegister r, Operand& o) const;
+    bool convMem(const ZydisDecodedOperand& zo, Operand& o) const;
+    bool conv(const ZydisDecodedOperand& zo, unsigned effSize, Operand& o) const;
+    bool directTarget(const ZydisDecodedOperand& zo, std::uint64_t& target) const;
+
+    bool lowerAlu(Op op, FlagEffect flags);
+    bool lowerUnary(Op op, FlagEffect flags);
+    bool lowerShift(Op op);
+    bool lowerExtend(Op op);
+    bool lowerBranch(bool isCall);
+
+    static Operand rsp() { return Operand::makeReg(kRsp, 8); }
+    static Operand stackTop() {
+        MemRef m;
+        m.base = kRsp;
+        return Operand::makeMem(m, 8);
+    }
+
+    const ZydisDecodedInstruction& insn_;
+    const ZydisDecodedOperand* ops_;
+    std::uint64_t va_;
+    ir::Function& fn_;
+    std::function<bool(std::uint64_t)> isExternal_;
+};
+
+bool Lowerer::convReg(ZydisRegister r, Operand& o) const {
+    switch (ZydisRegisterGetClass(r)) {
+        case ZYDIS_REGCLASS_GPR8:
+            if (r >= ZYDIS_REGISTER_AH && r <= ZYDIS_REGISTER_BH) {
+                o = Operand::makeReg(static_cast<std::uint8_t>(r - ZYDIS_REGISTER_AH), 1, true);
+                return true;
+            }
+            o = Operand::makeReg(static_cast<std::uint8_t>(ZydisRegisterGetId(r)), 1);
+            return true;
+        case ZYDIS_REGCLASS_GPR16:
+            o = Operand::makeReg(static_cast<std::uint8_t>(ZydisRegisterGetId(r)), 2);
+            return true;
+        case ZYDIS_REGCLASS_GPR32:
+            o = Operand::makeReg(static_cast<std::uint8_t>(ZydisRegisterGetId(r)), 4);
+            return true;
+        case ZYDIS_REGCLASS_GPR64:
+            o = Operand::makeReg(static_cast<std::uint8_t>(ZydisRegisterGetId(r)), 8);
+            return true;
+        default:
+            return false;  // vector, x87, segment, control registers, ...
+    }
+}
+
+bool Lowerer::convMem(const ZydisDecodedOperand& zo, Operand& o) const {
+    if (zo.mem.type != ZYDIS_MEMOP_TYPE_MEM && zo.mem.type != ZYDIS_MEMOP_TYPE_AGEN) return false;
+    MemRef m;
+    if (zo.mem.base == ZYDIS_REGISTER_RIP) {
+        ZyanU64 absolute = 0;
+        if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn_, &zo, va_, &absolute))) return false;
+        m.disp = static_cast<std::int64_t>(absolute);
+    } else {
+        if (zo.mem.base != ZYDIS_REGISTER_NONE) {
+            if (ZydisRegisterGetClass(zo.mem.base) != ZYDIS_REGCLASS_GPR64) return false;
+            m.base = static_cast<std::int8_t>(ZydisRegisterGetId(zo.mem.base));
+        }
+        if (zo.mem.index != ZYDIS_REGISTER_NONE) {
+            if (ZydisRegisterGetClass(zo.mem.index) != ZYDIS_REGCLASS_GPR64) return false;
+            m.index = static_cast<std::int8_t>(ZydisRegisterGetId(zo.mem.index));
+            m.scale = zo.mem.scale ? zo.mem.scale : 1;
+        }
+        if (zo.mem.disp.has_displacement) m.disp = zo.mem.disp.value;
+    }
+    if (zo.mem.segment == ZYDIS_REGISTER_FS) m.seg = Seg::Fs;
+    if (zo.mem.segment == ZYDIS_REGISTER_GS) m.seg = Seg::Gs;
+    o = Operand::makeMem(m, static_cast<std::uint8_t>(zo.size / 8));
+    return true;
+}
+
+bool Lowerer::conv(const ZydisDecodedOperand& zo, unsigned effSize, Operand& o) const {
+    switch (zo.type) {
+        case ZYDIS_OPERAND_TYPE_REGISTER: return convReg(zo.reg.value, o);
+        case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+            o = Operand::makeImm(signExtend(zo.imm.value.u, effSize), static_cast<std::uint8_t>(effSize));
+            return true;
+        case ZYDIS_OPERAND_TYPE_MEMORY: return convMem(zo, o);
+        default: return false;
+    }
+}
+
+bool Lowerer::directTarget(const ZydisDecodedOperand& zo, std::uint64_t& target) const {
+    if (zo.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || !zo.imm.is_relative) return false;
+    ZyanU64 t = 0;
+    if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn_, &zo, va_, &t))) return false;
+    target = t;
+    return true;
+}
+
+// add / sub / and / or / xor: dst = dst op src
+bool Lowerer::lowerAlu(Op op, FlagEffect flags) {
+    const unsigned sz = ops_[0].size / 8;
+    Operand d, s;
+    if (!conv(ops_[0], sz, d) || !conv(ops_[1], sz, s)) return false;
+    s = val(s);
+    if (d.kind == Operand::Kind::Reg) {
+        const bool zeroIdiom = (op == Op::Xor || op == Op::Sub) && s.kind == Operand::Kind::Reg && s.reg == d.reg &&
+                               s.size == d.size && s.high8 == d.high8;
+        if (zeroIdiom)
+            add(Op::Mov, d, Operand::makeImm(0, static_cast<std::uint8_t>(sz)), {}, FlagEffect::Logic);
+        else
+            add(op, d, d, s, flags);
+    } else if (d.kind == Operand::Kind::Mem) {
+        const Operand t = val(d);
+        add(op, t, t, s, flags);
+        add(Op::Store, d, t);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// inc / dec / neg / not: one operand, read and written.
+bool Lowerer::lowerUnary(Op op, FlagEffect flags) {
+    const unsigned sz = ops_[0].size / 8;
+    Operand d;
+    if (!conv(ops_[0], sz, d)) return false;
+    const bool step = op == Op::Add || op == Op::Sub;  // inc / dec
+    const Operand one = Operand::makeImm(1, static_cast<std::uint8_t>(sz));
+    auto emit = [&](const Operand& v) {
+        if (step) add(op, v, v, one, flags);
+        else add(op, v, v, {}, flags);
+    };
+    if (d.kind == Operand::Kind::Reg) {
+        emit(d);
+    } else if (d.kind == Operand::Kind::Mem) {
+        const Operand t = val(d);
+        emit(t);
+        add(Op::Store, d, t);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool Lowerer::lowerShift(Op op) {
+    const unsigned sz = ops_[0].size / 8;
+    Operand d, count;
+    if (!conv(ops_[0], sz, d) || !conv(ops_[1], 1, count)) return false;
+    if (d.kind == Operand::Kind::Reg) {
+        add(op, d, d, count, FlagEffect::Clobber);
+    } else if (d.kind == Operand::Kind::Mem) {
+        const Operand t = val(d);
+        add(op, t, t, count, FlagEffect::Clobber);
+        add(Op::Store, d, t);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// movzx / movsx / movsxd
+bool Lowerer::lowerExtend(Op op) {
+    Operand d, s;
+    if (!conv(ops_[0], ops_[0].size / 8, d) || !conv(ops_[1], ops_[1].size / 8, s)) return false;
+    if (d.kind != Operand::Kind::Reg) return false;
+    s = val(s);
+    add(s.size == d.size ? Op::Mov : op, d, s);
+    return true;
+}
+
+// call / jmp (jcc is handled by the caller)
+bool Lowerer::lowerBranch(bool isCall) {
+    std::uint64_t target = 0;
+    if (directTarget(ops_[0], target)) {
+        if (isCall) {
+            add(Op::Call, {}, Operand::makeImm(static_cast<std::int64_t>(target), 8), {}, FlagEffect::Clobber);
+        } else {
+            Inst& j = add(Op::Jmp);
+            j.target = target;
+            j.external = isExternal_(target);
+        }
+        return true;
+    }
+    Operand a;
+    if (!conv(ops_[0], 8, a) || (a.kind != Operand::Kind::Reg && a.kind != Operand::Kind::Mem)) return false;
+    add(isCall ? Op::Call : Op::JmpInd, {}, a, {}, isCall ? FlagEffect::Clobber : FlagEffect::None);
+    return true;
+}
+
+bool Lowerer::lower() {
+    const ZydisMnemonic m = insn_.mnemonic;
+
+    if (const Cond c = condOf(m); c != Cond::None) {
+        if (insn_.meta.category == ZYDIS_CATEGORY_COND_BR) {
+            std::uint64_t target = 0;
+            if (!directTarget(ops_[0], target)) return false;
+            Inst& br = add(Op::Br);
+            br.cond = c;
+            br.target = target;
+            br.external = isExternal_(target);
+            return true;
+        }
+        Operand d;
+        if (!conv(ops_[0], ops_[0].size / 8, d)) return false;
+        if (insn_.meta.category == ZYDIS_CATEGORY_CMOV) {
+            Operand s;
+            if (!conv(ops_[1], d.size, s) || d.kind != Operand::Kind::Reg) return false;
+            s = val(s);
+            add(Op::CMov, d, s).cond = c;
+            return true;
+        }
+        // setcc
+        if (d.kind == Operand::Kind::Reg) {
+            add(Op::SetCC, d).cond = c;
+        } else if (d.kind == Operand::Kind::Mem) {
+            const Operand t = temp(1);
+            add(Op::SetCC, t).cond = c;
+            add(Op::Store, d, t);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    switch (m) {
+        case ZYDIS_MNEMONIC_MOV: {
+            const unsigned sz = ops_[0].size / 8;
+            Operand d, s;
+            if (!conv(ops_[0], sz, d) || !conv(ops_[1], sz, s)) return false;
+            if (d.kind == Operand::Kind::Reg) {
+                add(s.kind == Operand::Kind::Mem ? Op::Load : Op::Mov, d, s);
+            } else if (d.kind == Operand::Kind::Mem && s.kind != Operand::Kind::Mem) {
+                add(Op::Store, d, s);
+            } else {
+                return false;
+            }
+            return true;
+        }
+        case ZYDIS_MNEMONIC_MOVZX: return lowerExtend(Op::ZExt);
+        case ZYDIS_MNEMONIC_MOVSX:
+        case ZYDIS_MNEMONIC_MOVSXD: return lowerExtend(Op::SExt);
+        case ZYDIS_MNEMONIC_LEA: {
+            Operand d, s;
+            if (!conv(ops_[0], ops_[0].size / 8, d) || !conv(ops_[1], 8, s) || d.kind != Operand::Kind::Reg ||
+                s.kind != Operand::Kind::Mem)
+                return false;
+            add(Op::Lea, d, s);
+            return true;
+        }
+        case ZYDIS_MNEMONIC_ADD: return lowerAlu(Op::Add, FlagEffect::Result);
+        case ZYDIS_MNEMONIC_SUB: return lowerAlu(Op::Sub, FlagEffect::Result);
+        case ZYDIS_MNEMONIC_AND: return lowerAlu(Op::And, FlagEffect::Logic);
+        case ZYDIS_MNEMONIC_OR: return lowerAlu(Op::Or, FlagEffect::Logic);
+        case ZYDIS_MNEMONIC_XOR: return lowerAlu(Op::Xor, FlagEffect::Logic);
+        case ZYDIS_MNEMONIC_INC: return lowerUnary(Op::Add, FlagEffect::Result);
+        case ZYDIS_MNEMONIC_DEC: return lowerUnary(Op::Sub, FlagEffect::Result);
+        case ZYDIS_MNEMONIC_NEG: return lowerUnary(Op::Neg, FlagEffect::Result);
+        case ZYDIS_MNEMONIC_NOT: return lowerUnary(Op::Not, FlagEffect::None);
+        case ZYDIS_MNEMONIC_SHL: return lowerShift(Op::Shl);
+        case ZYDIS_MNEMONIC_SHR: return lowerShift(Op::Shr);
+        case ZYDIS_MNEMONIC_SAR: return lowerShift(Op::Sar);
+        case ZYDIS_MNEMONIC_IMUL: {
+            const unsigned sz = ops_[0].size / 8;
+            Operand d, a, b;
+            if (insn_.operand_count_visible == 2) {
+                if (!conv(ops_[0], sz, d) || !conv(ops_[1], sz, b) || d.kind != Operand::Kind::Reg) return false;
+                add(Op::Mul, d, d, val(b), FlagEffect::Clobber);
+                return true;
+            }
+            if (insn_.operand_count_visible == 3) {
+                if (!conv(ops_[0], sz, d) || !conv(ops_[1], sz, a) || !conv(ops_[2], sz, b) ||
+                    d.kind != Operand::Kind::Reg)
+                    return false;
+                add(Op::Mul, d, val(a), b, FlagEffect::Clobber);
+                return true;
+            }
+            return false;  // one-operand form: implicit rdx:rax
+        }
+        case ZYDIS_MNEMONIC_CMP:
+        case ZYDIS_MNEMONIC_TEST: {
+            const unsigned sz = ops_[0].size / 8;
+            Operand a, b;
+            if (!conv(ops_[0], sz, a) || !conv(ops_[1], sz, b)) return false;
+            a = val(a);
+            b = val(b);
+            const bool cmp = m == ZYDIS_MNEMONIC_CMP;
+            add(cmp ? Op::Cmp : Op::Test, {}, a, b, cmp ? FlagEffect::Compare : FlagEffect::Test);
+            return true;
+        }
+        case ZYDIS_MNEMONIC_PUSH: {
+            if (ops_[0].size != 64) return false;
+            Operand s;
+            if (!conv(ops_[0], 8, s)) return false;
+            if (s.kind == Operand::Kind::Reg && s.reg == kRsp) return false;
+            s = val(s);
+            add(Op::Sub, rsp(), rsp(), Operand::makeImm(8, 8));
+            add(Op::Store, stackTop(), s);
+            return true;
+        }
+        case ZYDIS_MNEMONIC_POP: {
+            Operand d;
+            if (ops_[0].size != 64 || !conv(ops_[0], 8, d) || d.kind != Operand::Kind::Reg || d.reg == kRsp)
+                return false;
+            add(Op::Load, d, stackTop());
+            add(Op::Add, rsp(), rsp(), Operand::makeImm(8, 8));
+            return true;
+        }
+        case ZYDIS_MNEMONIC_LEAVE: {
+            const Operand rbp = Operand::makeReg(kRbp, 8);
+            add(Op::Mov, rsp(), rbp);
+            add(Op::Load, rbp, stackTop());
+            add(Op::Add, rsp(), rsp(), Operand::makeImm(8, 8));
+            return true;
+        }
+        case ZYDIS_MNEMONIC_CALL: return lowerBranch(true);
+        case ZYDIS_MNEMONIC_JMP: return lowerBranch(false);
+        case ZYDIS_MNEMONIC_RET:
+            add(Op::Ret);
+            return true;
+        case ZYDIS_MNEMONIC_INT3:
+        case ZYDIS_MNEMONIC_UD2:
+        case ZYDIS_MNEMONIC_HLT:
+            add(Op::Trap);
+            return true;
+        case ZYDIS_MNEMONIC_NOP:
+        case ZYDIS_MNEMONIC_ENDBR64:
+        case ZYDIS_MNEMONIC_ENDBR32:
+            add(Op::Nop);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool endsFlow(const ZydisDecodedInstruction& insn) {
+    return insn.meta.category == ZYDIS_CATEGORY_RET || insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
+           insn.mnemonic == ZYDIS_MNEMONIC_INT3 || insn.mnemonic == ZYDIS_MNEMONIC_HLT ||
+           insn.mnemonic == ZYDIS_MNEMONIC_UD2;
+}
+
+bool endsBlock(Op op) { return op == Op::Jmp || op == Op::JmpInd || op == Op::Ret || op == Op::Trap; }
+
+}  // namespace
+
+std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
+    if (disassembly_.codeAt(entry).empty()) return std::nullopt;
+
+    ZydisDecoder decoder;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    ZydisFormatter formatter;
+    ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
+
+    struct Decoded {
+        ZydisDecodedInstruction insn;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    };
+    std::map<std::uint32_t, Decoded> insns;  // by RVA
+    std::set<std::uint32_t> leaders{entry};
+
+    // A jump to another function's start is a tail call, not part of this function.
+    auto isTailCall = [&](std::uint32_t rva) { return rva != entry && analysis_.functionAt(rva) != nullptr; };
+    auto toRva = [&](std::uint64_t va, std::uint32_t& rva) {
+        if (va < imageBase_ || va - imageBase_ > 0xFFFFFFFFull) return false;
+        rva = static_cast<std::uint32_t>(va - imageBase_);
+        return true;
+    };
+
+    // Phase 1: find the instructions of the function and where blocks begin.
+    std::vector<std::uint32_t> work{entry};
+    while (!work.empty()) {
+        std::uint32_t rva = work.back();
+        work.pop_back();
+        while (!insns.count(rva)) {
+            const auto code = disassembly_.codeAt(rva);
+            if (code.empty()) break;
+            Decoded d;
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code.data(), code.size(), &d.insn, d.ops))) break;
+            const Decoded& dd = insns.emplace(rva, d).first->second;
+
+            const auto cat = dd.insn.meta.category;
+            if (cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) {
+                const ZydisDecodedOperand& op = dd.ops[0];
+                std::uint32_t t;
+                if (dd.insn.operand_count_visible > 0 && op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    op.imm.is_relative) {
+                    ZyanU64 target = 0;
+                    if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&dd.insn, &op, imageBase_ + rva, &target)) &&
+                        toRva(target, t) && !isTailCall(t) && !disassembly_.codeAt(t).empty()) {
+                        leaders.insert(t);
+                        work.push_back(t);
+                    }
+                }
+                if (cat == ZYDIS_CATEGORY_COND_BR) leaders.insert(rva + dd.insn.length);
+            }
+            if (endsFlow(dd.insn)) break;
+            rva += dd.insn.length;
+        }
+    }
+
+    ir::Function fn;
+    fn.entry = imageBase_ + entry;
+    if (const Function* known = analysis_.functionAt(entry); known && !known->name.empty()) {
+        fn.name = known->name;
+    } else {
+        char sub[24];
+        std::snprintf(sub, sizeof sub, "sub_%X", entry);
+        fn.name = sub;
+    }
+
+    auto isExternal = [&](std::uint64_t va) {
+        std::uint32_t t;
+        return !toRva(va, t) || isTailCall(t) || !insns.count(t);
+    };
+
+    // Phase 2: one block per leader, lowered instruction by instruction.
+    for (const std::uint32_t leader : leaders) {
+        if (!insns.count(leader)) continue;
+        Block block;
+        block.start = imageBase_ + leader;
+        std::uint32_t rva = leader;
+        while (true) {
+            const Decoded& d = insns.at(rva);
+            const std::uint64_t va = imageBase_ + rva;
+            Lowerer lowerer(d.insn, d.ops, va, fn, isExternal);
+            if (lowerer.lower() && !lowerer.out.empty()) {
+                for (Inst& in : lowerer.out) block.insts.push_back(std::move(in));
+            } else {
+                Inst in;
+                in.op = Op::Unknown;
+                in.flags = FlagEffect::Clobber;
+                in.addr = va;
+                char text[256] = "?";
+                ZydisFormatterFormatInstruction(&formatter, &d.insn, d.ops, d.insn.operand_count_visible, text,
+                                                sizeof text, va, ZYAN_NULL);
+                in.text = text;
+                block.insts.push_back(std::move(in));
+            }
+
+            const std::uint32_t next = rva + d.insn.length;
+            const Op last = block.insts.back().op;
+            if (last == Op::Br) {
+                block.fallthrough = imageBase_ + next;
+                break;
+            }
+            if (endsBlock(last)) break;
+            if (leaders.count(next)) {
+                block.fallthrough = imageBase_ + next;
+                break;
+            }
+            if (!insns.count(next)) break;
+            rva = next;
+        }
+        fn.blocks.push_back(std::move(block));
+    }
+    return fn;
+}

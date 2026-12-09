@@ -15,12 +15,15 @@
 #include "file_browser.h"
 #include "file_info.h"
 #include "hex_view.h"
+#include "ir.h"
+#include "lifter.h"
 #include "menu.h"
 #include "menu_view.h"
 #include "message_view.h"
 #include "pe_info.h"
 #include "settings.h"
 #include "table_view.h"
+#include "text_view.h"
 #include "terminal.h"
 
 // The file chosen with "Open binary". While it is set, the main menu also offers "Show file info".
@@ -192,6 +195,51 @@ int main() {
                             openHex(*offset);
                         else
                             MessageView(terminal, "This function has no data in the file.").show();
+                    }
+                });
+
+                menu.add("Show IR of a function", [&] {
+                    if (!disassembly || analysis.functions().empty()) {
+                        MessageView(terminal, "No functions known yet.").show();
+                        return;
+                    }
+                    auto hex8 = [](std::uint32_t v) {
+                        char buf[16];
+                        std::snprintf(buf, sizeof buf, "%08X", v);
+                        return std::string(buf);
+                    };
+                    std::vector<TableView::Row> rows;
+                    std::vector<std::uint32_t> rvas;
+                    for (const auto& [rva, f] : analysis.functions()) {
+                        rows.push_back({hex8(rva), f.name.empty() ? "sub_" + hex8(rva) : f.name});
+                        rvas.push_back(rva);
+                    }
+                    const std::uint64_t base = pe->imageBase();
+                    const Lifter lifter(*disassembly, analysis, base);
+                    const ir::Namer namer = [&](std::uint64_t va) -> std::string {
+                        if (va < base || va - base > 0xFFFFFFFFull) return {};
+                        const auto rva = static_cast<std::uint32_t>(va - base);
+                        const Function* f = analysis.functionAt(rva);
+                        if (!f) return {};
+                        return f->name.empty() ? "sub_" + hex8(rva) : f->name;
+                    };
+                    // Enter lifts the function and shows its IR; Esc returns here.
+                    std::size_t selected = 0;
+                    while (true) {
+                        TableView view(terminal, {{"RVA", TableView::Align::Right}, {"Name"}}, rows);
+                        view.setHeading("Functions of " + toUtf8(g_selectedFile->filename()) + "   (Enter: show IR)");
+                        view.setInitialSelection(selected);
+                        view.show();
+                        if (!view.selection()) break;
+                        selected = *view.selection();
+                        const auto fn = lifter.lift(rvas[selected]);
+                        if (!fn) {
+                            MessageView(terminal, "This function has no code to lift.").show();
+                            continue;
+                        }
+                        TextView(terminal, "IR of " + fn->name + "   (Up/Down/PgUp/PgDn: scroll, Esc: back)",
+                                 ir::toString(*fn, namer))
+                            .show();
                     }
                 });
 

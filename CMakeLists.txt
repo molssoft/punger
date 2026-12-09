@@ -72,6 +72,9 @@ add_executable(punger
     src/file_browser.cpp
     src/file_info.cpp
     src/hex_view.cpp
+    src/ir.cpp
+    src/lifter.cpp
+    src/text_view.cpp
     src/ini_file.cpp
     src/pe_info.cpp
     src/settings.cpp

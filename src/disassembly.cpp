@@ -67,6 +67,12 @@ const Disassembly::Block* Disassembly::blockForOffset(std::uint64_t offset) cons
     return offset - it->fileStart < it->bytes.size() ? &*it : nullptr;
 }
 
+std::span<const std::uint8_t> Disassembly::codeAt(std::uint32_t rva) const {
+    for (const Block& b : blocks_)
+        if (rva >= b.rva && rva - b.rva < b.bytes.size()) return {b.bytes.data() + (rva - b.rva), b.bytes.size() - (rva - b.rva)};
+    return {};
+}
+
 Disassembly::Result Disassembly::discover() {
     Result result;
     if (!impl_) return result;

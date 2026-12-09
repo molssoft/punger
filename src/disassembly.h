@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,10 @@ public:
         std::uint32_t length = 0;
         std::string text;  // as the formatter writes it, without a function name
     };
+
+    // The code bytes from `rva` to the end of the code range that holds it (empty if `rva` is not
+    // in code that has been loaded). Valid until the next discover().
+    std::span<const std::uint8_t> codeAt(std::uint32_t rva) const;
 
     // The instruction that covers file byte `offset`; nullopt if discovery did not reach it.
     std::optional<Instruction> instructionAt(std::uint64_t offset) const;

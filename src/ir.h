@@ -1,0 +1,159 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+// A small three-address intermediate representation for x64 code, the step between the
+// disassembly and C. Not SSA: registers are plain variables that can be assigned many times;
+// temporaries (tN) are assigned once.
+//
+// Conventions
+//  - Addresses are virtual addresses (image base + RVA); `Inst::addr` is where the instruction
+//    came from in the binary, so every IR line maps back to the disassembly.
+//  - Registers are the 16 general purpose registers. An operand names a register and a width;
+//    x64 partial-write rules are part of the operand's meaning: a write of 32 bits zero-extends
+//    into the full register, a write of 8 or 16 bits keeps the rest. Reads truncate.
+//  - Memory operands only appear in Load, Store, Lea, Call and JmpInd. Everything else works on
+//    registers, temporaries and immediates.
+//  - Flags are lazy. Nothing materializes ZF/SF/CF/OF. An instruction that sets flags says so
+//    in `Inst::flags`; a consumer (Br, SetCC, CMov) is resolved to a comparison on demand with
+//    resolveCondition(), which looks back to the instruction that produced the flags.
+namespace ir {
+
+enum class Op : std::uint8_t {
+    Mov,      // dst = a
+    Load,     // dst = *(a)          a is a Mem operand; the width is dst's
+    Store,    // *(dst) = a          dst is a Mem operand; the width is a's
+    Lea,      // dst = address of a  a is a Mem operand
+    Add, Sub, Mul, And, Or, Xor,  // dst = a op b
+    Shl, Shr, Sar,                // dst = a shifted by b
+    Neg, Not,                     // dst = -a, ~a
+    ZExt, SExt, Trunc,            // dst = a, widened (zero / sign) or narrowed to dst's width
+    Cmp,      // flags = a - b        (no destination)
+    Test,     // flags = a & b        (no destination)
+    SetCC,    // dst = cond ? 1 : 0
+    CMov,     // if (cond) dst = a
+    Jmp,      // goto target
+    Br,       // if (cond) goto target, otherwise fall through to the next block
+    JmpInd,   // goto *a              (jump tables, tail calls through a pointer)
+    Call,     // call a               a is an Imm (direct), Reg, or Mem (indirect)
+    Ret,
+    Trap,     // int3 / ud2 / hlt: execution does not continue
+    Nop,
+    Unknown,  // not lifted; `text` holds the original instruction
+};
+
+enum class Cond : std::uint8_t { None, O, NO, B, AE, E, NE, BE, A, S, NS, P, NP, L, GE, LE, G };
+
+// What an instruction does to the flags.
+enum class FlagEffect : std::uint8_t {
+    None,     // leaves them alone
+    Compare,  // flags describe the comparison a ? b           (Cmp)
+    Test,     // flags describe a & b, CF = OF = 0              (Test)
+    Logic,    // flags describe the result, CF = OF = 0         (and, or, xor)
+    Result,   // ZF and SF describe the result; CF/OF not modelled (add, sub, inc, dec, neg)
+    Clobber,  // flags are changed in a way that is not modelled (shifts, mul, calls, ...)
+};
+
+enum class Seg : std::uint8_t { None, Fs, Gs };
+
+struct MemRef {
+    std::int8_t base = -1;   // register number 0..15, -1 = none
+    std::int8_t index = -1;
+    std::uint8_t scale = 1;
+    Seg seg = Seg::None;
+    std::int64_t disp = 0;   // a rip-relative operand is turned into an absolute address here
+};
+
+struct Operand {
+    enum class Kind : std::uint8_t { None, Reg, Imm, Temp, Mem };
+    Kind kind = Kind::None;
+    std::uint8_t size = 0;   // bytes: 1, 2, 4 or 8
+    bool high8 = false;      // Reg only: ah, ch, dh, bh
+    std::uint8_t reg = 0;    // Reg: 0 = rax, 1 = rcx, 2 = rdx, 3 = rbx, 4 = rsp, 5 = rbp, 6 = rsi, 7 = rdi, 8..15 = r8..r15
+    std::uint32_t temp = 0;  // Temp: number
+    std::int64_t imm = 0;    // Imm: the value, sign-extended from `size`
+    MemRef mem;              // Mem
+
+    static Operand makeReg(std::uint8_t r, std::uint8_t size, bool high8 = false) {
+        Operand o; o.kind = Kind::Reg; o.reg = r; o.size = size; o.high8 = high8; return o;
+    }
+    static Operand makeImm(std::int64_t v, std::uint8_t size) {
+        Operand o; o.kind = Kind::Imm; o.imm = v; o.size = size; return o;
+    }
+    static Operand makeTemp(std::uint32_t n, std::uint8_t size) {
+        Operand o; o.kind = Kind::Temp; o.temp = n; o.size = size; return o;
+    }
+    static Operand makeMem(const MemRef& m, std::uint8_t size) {
+        Operand o; o.kind = Kind::Mem; o.mem = m; o.size = size; return o;
+    }
+
+    bool isNone() const { return kind == Kind::None; }
+};
+
+struct Inst {
+    Op op = Op::Nop;
+    Cond cond = Cond::None;                // Br, SetCC, CMov
+    FlagEffect flags = FlagEffect::None;
+    Operand dst, a, b;
+    std::uint64_t addr = 0;                // address of the machine instruction this came from
+    std::uint64_t target = 0;              // Jmp, Br: the address jumped to
+    bool external = false;                 // Jmp: target lies outside this function (a tail call)
+    std::string text;                      // Unknown: the original instruction
+};
+
+// Straight-line code: entered at the top, left at the bottom. The last instruction is a
+// Jmp / JmpInd / Ret / Trap, a Br (which falls through), or any instruction when the block
+// simply runs into the next one (`fallthrough`).
+struct Block {
+    std::uint64_t start = 0;
+    std::vector<Inst> insts;
+    std::optional<std::uint64_t> fallthrough;  // start of the block that follows, if control can get there
+};
+
+struct Function {
+    std::uint64_t entry = 0;
+    std::string name;
+    std::vector<Block> blocks;                 // sorted by start; the first one is the entry
+    std::uint32_t tempCount = 0;
+};
+
+// The result of resolving a flag consumer: "lhs rel rhs".
+enum class Rel : std::uint8_t {
+    Eq, Ne,
+    ULt, UGe, ULe, UGt,
+    SLt, SGe, SLe, SGt,
+    AndZero, AndNonZero,   // (lhs & rhs) == 0 / != 0
+    Always, Never,
+    Unknown,               // flags come from somewhere the IR does not know (other block, unmodelled op)
+};
+
+struct Condition {
+    Rel rel = Rel::Unknown;
+    Operand lhs, rhs;
+};
+
+// Resolves the flag consumer `block.insts[index]` (Br, SetCC or CMov) to a comparison, by finding
+// the instruction that set the flags. Gives Rel::Unknown when that is not possible: the producer
+// is in another block, does not model the flags the condition needs, or one of its operands was
+// overwritten before the consumer.
+Condition resolveCondition(const Block& block, std::size_t index);
+
+// --- printing ---
+
+// Maps an address to a name for call and jump targets; may return an empty string.
+using Namer = std::function<std::string(std::uint64_t)>;
+
+const char* toString(Op op);
+const char* toString(Cond c);
+std::string toString(const Operand& o);
+std::string toString(const Condition& c);
+// One line, without the address column: "rax = rax + 0x28", "if (eax <s 10) goto 0x140001020".
+std::string toString(const Block& block, std::size_t index, const Namer& namer = {});
+// The whole function, one instruction per line: "140001004   rax = rax + 5".
+std::string toString(const Function& f, const Namer& namer = {});
+
+}  // namespace ir

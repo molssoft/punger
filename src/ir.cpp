@@ -1,0 +1,380 @@
+#include "ir.h"
+
+#include <cstdio>
+
+namespace ir {
+
+namespace {
+
+const char* const kReg64[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+const char* const kReg32[16] = {"eax",  "ecx",  "edx",  "ebx",  "esp",  "ebp",  "esi",  "edi",
+                                "r8d",  "r9d",  "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"};
+const char* const kReg16[16] = {"ax",   "cx",   "dx",   "bx",   "sp",   "bp",   "si",   "di",
+                                "r8w",  "r9w",  "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"};
+const char* const kReg8[16] = {"al",   "cl",   "dl",   "bl",   "spl",  "bpl",  "sil",  "dil",
+                               "r8b",  "r9b",  "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"};
+const char* const kRegHigh8[4] = {"ah", "ch", "dh", "bh"};
+
+std::string hex(std::uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "0x%llX", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+// Small values in decimal, larger ones in hex, negative ones with a minus sign.
+std::string number(std::int64_t v) {
+    const bool neg = v < 0;
+    const std::uint64_t mag = neg ? 0 - static_cast<std::uint64_t>(v) : static_cast<std::uint64_t>(v);
+    std::string s = mag < 10 ? std::to_string(mag) : hex(mag);
+    return neg ? "-" + s : s;
+}
+
+std::string regName(std::uint8_t reg, std::uint8_t size, bool high8) {
+    if (reg > 15) return "r?";
+    if (high8 && reg < 4) return kRegHigh8[reg];
+    switch (size) {
+        case 1: return kReg8[reg];
+        case 2: return kReg16[reg];
+        case 4: return kReg32[reg];
+        default: return kReg64[reg];
+    }
+}
+
+const char* sizePrefix(std::uint8_t size) {
+    switch (size) {
+        case 1: return "u8";
+        case 2: return "u16";
+        case 4: return "u32";
+        case 8: return "u64";
+        default: return "u?";
+    }
+}
+
+std::string memText(const MemRef& m, std::uint8_t size, bool withSize) {
+    std::string s;
+    if (withSize) s += sizePrefix(size);
+    s += '[';
+    if (m.seg == Seg::Fs) s += "fs:";
+    if (m.seg == Seg::Gs) s += "gs:";
+    bool any = false;
+    if (m.base >= 0) {
+        s += kReg64[m.base & 15];
+        any = true;
+    }
+    if (m.index >= 0) {
+        if (any) s += " + ";
+        s += kReg64[m.index & 15];
+        if (m.scale != 1) s += "*" + std::to_string(m.scale);
+        any = true;
+    }
+    if (!any) {
+        s += hex(static_cast<std::uint64_t>(m.disp));  // absolute address
+    } else if (m.disp != 0) {
+        s += m.disp < 0 ? " - " : " + ";
+        s += number(m.disp < 0 ? -m.disp : m.disp);
+    }
+    return s + ']';
+}
+
+bool sameVariable(const Operand& x, const Operand& y) {
+    if (x.kind != y.kind) return false;
+    if (x.kind == Operand::Kind::Reg) return x.reg == y.reg && x.size == y.size && x.high8 == y.high8;
+    if (x.kind == Operand::Kind::Temp) return x.temp == y.temp;
+    return false;
+}
+
+// True if `inst` may change register `reg` (any width).
+bool writesReg(const Inst& inst, std::uint8_t reg) {
+    if (inst.op == Op::Unknown || inst.op == Op::Call) return true;
+    if (inst.op == Op::Store || inst.op == Op::Cmp || inst.op == Op::Test) return false;
+    return inst.dst.kind == Operand::Kind::Reg && inst.dst.reg == reg;
+}
+
+std::string loc(std::uint64_t addr) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "loc_%llX", static_cast<unsigned long long>(addr));
+    return buf;
+}
+
+std::string addressText(std::uint64_t addr, const Namer& namer) {
+    if (namer) {
+        std::string n = namer(addr);
+        if (!n.empty()) return n;
+    }
+    return hex(addr);
+}
+
+}  // namespace
+
+const char* toString(Op op) {
+    switch (op) {
+        case Op::Mov: return "mov";
+        case Op::Load: return "load";
+        case Op::Store: return "store";
+        case Op::Lea: return "lea";
+        case Op::Add: return "add";
+        case Op::Sub: return "sub";
+        case Op::Mul: return "mul";
+        case Op::And: return "and";
+        case Op::Or: return "or";
+        case Op::Xor: return "xor";
+        case Op::Shl: return "shl";
+        case Op::Shr: return "shr";
+        case Op::Sar: return "sar";
+        case Op::Neg: return "neg";
+        case Op::Not: return "not";
+        case Op::ZExt: return "zext";
+        case Op::SExt: return "sext";
+        case Op::Trunc: return "trunc";
+        case Op::Cmp: return "cmp";
+        case Op::Test: return "test";
+        case Op::SetCC: return "setcc";
+        case Op::CMov: return "cmov";
+        case Op::Jmp: return "jmp";
+        case Op::Br: return "br";
+        case Op::JmpInd: return "jmpind";
+        case Op::Call: return "call";
+        case Op::Ret: return "ret";
+        case Op::Trap: return "trap";
+        case Op::Nop: return "nop";
+        case Op::Unknown: return "unknown";
+    }
+    return "?";
+}
+
+const char* toString(Cond c) {
+    switch (c) {
+        case Cond::None: return "";
+        case Cond::O: return "o";
+        case Cond::NO: return "no";
+        case Cond::B: return "b";
+        case Cond::AE: return "ae";
+        case Cond::E: return "e";
+        case Cond::NE: return "ne";
+        case Cond::BE: return "be";
+        case Cond::A: return "a";
+        case Cond::S: return "s";
+        case Cond::NS: return "ns";
+        case Cond::P: return "p";
+        case Cond::NP: return "np";
+        case Cond::L: return "l";
+        case Cond::GE: return "ge";
+        case Cond::LE: return "le";
+        case Cond::G: return "g";
+    }
+    return "?";
+}
+
+std::string toString(const Operand& o) {
+    switch (o.kind) {
+        case Operand::Kind::None: return "";
+        case Operand::Kind::Reg: return regName(o.reg, o.size, o.high8);
+        case Operand::Kind::Imm: return number(o.imm);
+        case Operand::Kind::Temp: return "t" + std::to_string(o.temp);
+        case Operand::Kind::Mem: return memText(o.mem, o.size, true);
+    }
+    return "?";
+}
+
+std::string toString(const Condition& c) {
+    const std::string l = toString(c.lhs), r = toString(c.rhs);
+    switch (c.rel) {
+        case Rel::Eq: return l + " == " + r;
+        case Rel::Ne: return l + " != " + r;
+        case Rel::ULt: return l + " <u " + r;
+        case Rel::UGe: return l + " >=u " + r;
+        case Rel::ULe: return l + " <=u " + r;
+        case Rel::UGt: return l + " >u " + r;
+        case Rel::SLt: return l + " <s " + r;
+        case Rel::SGe: return l + " >=s " + r;
+        case Rel::SLe: return l + " <=s " + r;
+        case Rel::SGt: return l + " >s " + r;
+        case Rel::AndZero: return "(" + l + " & " + r + ") == 0";
+        case Rel::AndNonZero: return "(" + l + " & " + r + ") != 0";
+        case Rel::Always: return "true";
+        case Rel::Never: return "false";
+        case Rel::Unknown: return "?";
+    }
+    return "?";
+}
+
+Condition resolveCondition(const Block& block, std::size_t index) {
+    Condition unknown;
+    if (index >= block.insts.size()) return unknown;
+    const Cond cond = block.insts[index].cond;
+
+    // The nearest earlier instruction that touches the flags.
+    std::size_t j = index;
+    while (j > 0 && block.insts[j - 1].flags == FlagEffect::None) --j;
+    if (j == 0) return unknown;  // flags come from another block
+    --j;
+    const Inst& p = block.insts[j];
+
+    // The operands the condition will be written in terms of.
+    Operand lhs, rhs = Operand::makeImm(0, 0);
+    enum class Shape { Compare, Zero, TestAnd } shape = Shape::Zero;
+    switch (p.flags) {
+        case FlagEffect::Compare:
+            lhs = p.a;
+            rhs = p.b;
+            shape = Shape::Compare;
+            break;
+        case FlagEffect::Test:
+            lhs = p.a;
+            rhs = p.b;
+            shape = sameVariable(p.a, p.b) ? Shape::Zero : Shape::TestAnd;
+            break;
+        case FlagEffect::Logic:
+        case FlagEffect::Result:
+            lhs = p.dst;
+            shape = Shape::Zero;
+            break;
+        default:
+            return unknown;
+    }
+    if (shape == Shape::Zero) rhs = Operand::makeImm(0, lhs.size);
+
+    // The operands must still hold the values the flags were computed from.
+    for (const Operand* o : {&lhs, &rhs}) {
+        if (o->kind != Operand::Kind::Reg) continue;
+        for (std::size_t k = j + 1; k < index; ++k)
+            if (writesReg(block.insts[k], o->reg)) return unknown;
+    }
+
+    auto make = [&](Rel rel) {
+        Condition c;
+        c.rel = rel;
+        c.lhs = lhs;
+        c.rhs = rhs;
+        return c;
+    };
+    auto fixed = [&](Rel rel) {
+        Condition c;
+        c.rel = rel;
+        return c;
+    };
+
+    switch (shape) {
+        case Shape::Compare:
+            switch (cond) {
+                case Cond::E: return make(Rel::Eq);
+                case Cond::NE: return make(Rel::Ne);
+                case Cond::B: return make(Rel::ULt);
+                case Cond::AE: return make(Rel::UGe);
+                case Cond::BE: return make(Rel::ULe);
+                case Cond::A: return make(Rel::UGt);
+                case Cond::L: return make(Rel::SLt);
+                case Cond::GE: return make(Rel::SGe);
+                case Cond::LE: return make(Rel::SLe);
+                case Cond::G: return make(Rel::SGt);
+                default: return unknown;
+            }
+        case Shape::TestAnd:
+            if (cond == Cond::E) return make(Rel::AndZero);
+            if (cond == Cond::NE) return make(Rel::AndNonZero);
+            return unknown;
+        case Shape::Zero: {
+            // "lhs vs 0". Test and logic ops have CF = OF = 0, so every condition is expressible;
+            // add/sub-style results only guarantee ZF and SF.
+            switch (cond) {
+                case Cond::E: return make(Rel::Eq);
+                case Cond::NE: return make(Rel::Ne);
+                case Cond::S: return make(Rel::SLt);
+                case Cond::NS: return make(Rel::SGe);
+                default: break;
+            }
+            if (p.flags == FlagEffect::Result) return unknown;
+            switch (cond) {
+                case Cond::L: return make(Rel::SLt);
+                case Cond::GE: return make(Rel::SGe);
+                case Cond::LE: return make(Rel::SLe);
+                case Cond::G: return make(Rel::SGt);
+                case Cond::B: return fixed(Rel::Never);
+                case Cond::AE: return fixed(Rel::Always);
+                case Cond::BE: return make(Rel::Eq);
+                case Cond::A: return make(Rel::Ne);
+                default: return unknown;
+            }
+        }
+    }
+    return unknown;
+}
+
+std::string toString(const Block& block, std::size_t index, const Namer& namer) {
+    const Inst& in = block.insts[index];
+    const std::string d = toString(in.dst), a = toString(in.a), b = toString(in.b);
+
+    auto binary = [&](const char* sym) {
+        if (sameVariable(in.dst, in.a)) return d + ' ' + sym + "= " + b;
+        return d + " = " + a + ' ' + sym + ' ' + b;
+    };
+    auto jumpTarget = [&] { return in.external ? addressText(in.target, namer) : loc(in.target); };
+
+    switch (in.op) {
+        case Op::Mov:
+        case Op::Load:
+        case Op::Store: return d + " = " + a;
+        case Op::Lea: return d + " = &" + memText(in.a.mem, in.a.size, false);
+        case Op::Add: return binary("+");
+        case Op::Sub: return binary("-");
+        case Op::Mul: return binary("*");
+        case Op::And: return binary("&");
+        case Op::Or: return binary("|");
+        case Op::Xor: return binary("^");
+        case Op::Shl: return binary("<<");
+        case Op::Shr: return binary(">>");
+        case Op::Sar: return binary(">>s");
+        case Op::Neg: return d + " = -" + a;
+        case Op::Not: return d + " = ~" + a;
+        case Op::ZExt: return d + " = zext(" + a + ")";
+        case Op::SExt: return d + " = sext(" + a + ")";
+        case Op::Trunc: return d + " = trunc(" + a + ")";
+        case Op::Cmp: return "cmp " + a + ", " + b;
+        case Op::Test: return "test " + a + ", " + b;
+        case Op::SetCC: {
+            const Condition c = resolveCondition(block, index);
+            return d + " = (" + (c.rel == Rel::Unknown ? std::string("?") + toString(in.cond) : toString(c)) + ")";
+        }
+        case Op::CMov: {
+            const Condition c = resolveCondition(block, index);
+            return "if (" + (c.rel == Rel::Unknown ? std::string("?") + toString(in.cond) : toString(c)) + ") " + d +
+                   " = " + a;
+        }
+        case Op::Jmp: return (in.external ? "tailcall " : "goto ") + jumpTarget();
+        case Op::Br: {
+            const Condition c = resolveCondition(block, index);
+            return "if (" + (c.rel == Rel::Unknown ? std::string("?") + toString(in.cond) : toString(c)) +
+                   ") goto " + jumpTarget();
+        }
+        case Op::JmpInd: return "goto *" + a;
+        case Op::Call: return "call " + (in.a.kind == Operand::Kind::Imm
+                                             ? addressText(static_cast<std::uint64_t>(in.a.imm), namer)
+                                             : a);
+        case Op::Ret: return "return";
+        case Op::Trap: return "trap";
+        case Op::Nop: return "nop";
+        case Op::Unknown: return "?? " + in.text;
+    }
+    return "?";
+}
+
+std::string toString(const Function& f, const Namer& namer) {
+    std::string out = (f.name.empty() ? "function" : f.name) + " @ " + hex(f.entry) + "\n";
+    for (const Block& b : f.blocks) {
+        out += loc(b.start) + ":\n";
+        for (std::size_t i = 0; i < b.insts.size(); ++i) {
+            char addr[24];
+            std::snprintf(addr, sizeof addr, "  %llX   ", static_cast<unsigned long long>(b.insts[i].addr));
+            out += addr + toString(b, i, namer) + "\n";
+        }
+        if (b.fallthrough) {
+            const bool br = !b.insts.empty() && b.insts.back().op == Op::Br;
+            out += std::string("  ") + (br ? "else goto " : "(falls into ") + loc(*b.fallthrough) + (br ? "" : ")") + "\n";
+        }
+        out += "\n";
+    }
+    return out;
+}
+
+}  // namespace ir
