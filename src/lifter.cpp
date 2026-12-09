@@ -294,6 +294,11 @@ bool Lowerer::lowerBitTest(Op op) {
     if (sz != 2 && sz != 4 && sz != 8) return false;
     Operand d;
     if (!conv(ops_[0], sz, d)) return false;
+    const auto size8 = static_cast<std::uint8_t>(sz);
+    // CF is the old value of the bit: test a copy taken before the change (the change leaves the flags alone here).
+    auto testOld = [&](const Operand& old, const Operand& bitNumber) {
+        add(Op::Bt, {}, old, bitNumber, FlagEffect::Bit);
+    };
     if (ops_[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         // Bit number in a register: the mask is 1 << count, which shl takes modulo the width.
         Operand c;
@@ -304,21 +309,30 @@ bool Lowerer::lowerBitTest(Op op) {
             return true;
         }
         if (d.kind != Operand::Kind::Reg) return false;
+        const Operand old = temp(sz);
+        add(Op::Mov, old, d);
+        testOld(old, c);
         const Operand m = temp(sz);
-        add(Op::Mov, m, Operand::makeImm(1, static_cast<std::uint8_t>(sz)));
+        add(Op::Mov, m, Operand::makeImm(1, size8));
         add(Op::Shl, m, m, c);
         if (op == Op::And) add(Op::Not, m, m);
-        add(op, d, d, m, FlagEffect::Clobber);
+        add(op, d, d, m);
         return true;
     }
     const std::uint64_t bit = std::uint64_t{1} << (ops_[1].imm.value.u % (sz * 8));
-    const Operand mask = Operand::makeImm(signExtend(op == Op::And ? ~bit : bit, sz), static_cast<std::uint8_t>(sz));
+    const Operand mask = Operand::makeImm(signExtend(op == Op::And ? ~bit : bit, sz), size8);
+    const Operand number = Operand::makeImm(static_cast<std::int64_t>(ops_[1].imm.value.u % (sz * 8)), 1);
     if (d.kind == Operand::Kind::Reg) {
-        add(op, d, d, mask, FlagEffect::Clobber);
+        const Operand old = temp(sz);
+        add(Op::Mov, old, d);
+        testOld(old, number);
+        add(op, d, d, mask);
     } else if (d.kind == Operand::Kind::Mem) {
         const Operand t = val(d);
-        add(op, t, t, mask, FlagEffect::Clobber);
-        add(Op::Store, d, t);
+        testOld(t, number);
+        const Operand u = temp(sz);
+        add(op, u, t, mask);
+        add(Op::Store, d, u);
     } else {
         return false;
     }
