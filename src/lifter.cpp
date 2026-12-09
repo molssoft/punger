@@ -110,6 +110,8 @@ private:
     bool lowerExchange();
     bool lowerVectorMove();
     bool lowerBt();
+    bool lowerByteShift(Op op);
+    bool lowerShiftNoFlags(Op op);
     bool lowerScalarFloat(Op op, unsigned size);
     bool lowerScalarMove(unsigned size);
     bool lowerXmmGpr(unsigned size);
@@ -369,6 +371,33 @@ bool Lowerer::lowerVectorMove() {
     } else {
         return false;
     }
+    return true;
+}
+
+// shlx / shrx / sarx dst, src, count: a shift that leaves the flags alone and does not overwrite its source.
+bool Lowerer::lowerShiftNoFlags(Op op) {
+    const unsigned sz = ops_[0].size / 8;
+    Operand d, s, c;
+    if (insn_.operand_count_visible != 3 || !conv(ops_[0], sz, d) || !conv(ops_[1], sz, s) ||
+        !conv(ops_[2], sz, c) || d.kind != Operand::Kind::Reg || c.kind != Operand::Kind::Reg)
+        return false;
+    add(op, d, val(s), c);
+    return true;
+}
+
+// psrldq / pslldq xmm, imm: shift the whole register by a number of bytes (16 or more clears it).
+bool Lowerer::lowerByteShift(Op op) {
+    Operand d;
+    if (insn_.operand_count_visible != 2 || !conv(ops_[0], 16, d) || d.kind != Operand::Kind::Xmm ||
+        ops_[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+        return false;
+    const std::uint64_t bytes = ops_[1].imm.value.u & 0xFF;
+    if (bytes > 15)
+        add(Op::Mov, d, Operand::makeImm(0, 16));
+    else if (bytes != 0)
+        add(op, d, d, Operand::makeImm(static_cast<std::int64_t>(bytes * 8), 2));
+    else
+        add(Op::Nop);
     return true;
 }
 
@@ -675,6 +704,11 @@ bool Lowerer::lower() {
         case ZYDIS_MNEMONIC_MOVSS: return lowerScalarMove(4);
         case ZYDIS_MNEMONIC_MOVQ: return lowerXmmGpr(8);
         case ZYDIS_MNEMONIC_MOVD: return lowerXmmGpr(4);
+        case ZYDIS_MNEMONIC_SHLX: return lowerShiftNoFlags(Op::Shl);
+        case ZYDIS_MNEMONIC_SHRX: return lowerShiftNoFlags(Op::Shr);
+        case ZYDIS_MNEMONIC_SARX: return lowerShiftNoFlags(Op::Sar);
+        case ZYDIS_MNEMONIC_PSRLDQ: return lowerByteShift(Op::Shr);
+        case ZYDIS_MNEMONIC_PSLLDQ: return lowerByteShift(Op::Shl);
         case ZYDIS_MNEMONIC_BT: return lowerBt();
         case ZYDIS_MNEMONIC_BSF: return lowerBitScan("bsf");
         case ZYDIS_MNEMONIC_BSR: return lowerBitScan("bsr");
