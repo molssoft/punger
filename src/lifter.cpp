@@ -661,8 +661,8 @@ bool Lowerer::lower() {
         case ZYDIS_MNEMONIC_AND: return lowerAlu(Op::And, FlagEffect::Logic);
         case ZYDIS_MNEMONIC_OR: return lowerAlu(Op::Or, FlagEffect::Logic);
         case ZYDIS_MNEMONIC_XOR: return lowerAlu(Op::Xor, FlagEffect::Logic);
-        case ZYDIS_MNEMONIC_INC: return lowerUnary(Op::Add, FlagEffect::Result);
-        case ZYDIS_MNEMONIC_DEC: return lowerUnary(Op::Sub, FlagEffect::Result);
+        case ZYDIS_MNEMONIC_INC: return lowerUnary(Op::Add, FlagEffect::ResultKeepCF);
+        case ZYDIS_MNEMONIC_DEC: return lowerUnary(Op::Sub, FlagEffect::ResultKeepCF);
         case ZYDIS_MNEMONIC_NEG: return lowerUnary(Op::Neg, FlagEffect::Result);
         case ZYDIS_MNEMONIC_NOT: return lowerUnary(Op::Not, FlagEffect::None);
         case ZYDIS_MNEMONIC_SHL: return lowerShift(Op::Shl);

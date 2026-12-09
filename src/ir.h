@@ -74,7 +74,8 @@ enum class FlagEffect : std::uint8_t {
     Bit,      // CF is bit b of a, the others are not modelled  (Bt)
     FCompare, // ZF, PF, CF describe the floating point comparison a ? b (FCmp)
     Logic,    // flags describe the result, CF = OF = 0         (and, or, xor)
-    Result,   // ZF and SF describe the result; CF/OF not modelled (add, sub, inc, dec, neg)
+    Result,   // ZF and SF describe the result; add and sub also give CF / OF as for a compare / carry (add, sub, neg)
+    ResultKeepCF,  // as Result, but CF is left as it was (inc, dec)
     Clobber,  // flags are changed in a way that is not modelled (shifts, mul, calls, ...)
 };
 
@@ -170,6 +171,7 @@ enum class Rel : std::uint8_t {
 struct Condition {
     Rel rel = Rel::Unknown;
     Operand lhs, rhs;
+    bool lhsPlusRhs = false;  // the left side is "lhs + rhs", the value before a `lhs -= rhs`
 };
 
 // Resolves the flag consumer `block.insts[index]` (Br, SetCC or CMov) to a comparison, by finding

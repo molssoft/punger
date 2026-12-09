@@ -203,7 +203,8 @@ std::string toString(const Operand& o) {
 }
 
 std::string toString(const Condition& c) {
-    const std::string l = toString(c.lhs), r = toString(c.rhs);
+    const std::string r = toString(c.rhs);
+    const std::string l = c.lhsPlusRhs ? "(" + toString(c.lhs) + " + " + r + ")" : toString(c.lhs);
     switch (c.rel) {
         case Rel::Eq: return l + " == " + r;
         case Rel::Ne: return l + " != " + r;
@@ -282,6 +283,7 @@ Condition resolveCondition(const Block& block, std::size_t index) {
             break;
         case FlagEffect::Logic:
         case FlagEffect::Result:
+        case FlagEffect::ResultKeepCF:
             lhs = p.dst;
             shape = Shape::Zero;
             break;
@@ -290,6 +292,25 @@ Condition resolveCondition(const Block& block, std::size_t index) {
     }
     if (shape == Shape::Zero) rhs = Operand::makeImm(0, lhs.size);
 
+    // add / sub also set CF and OF: a sub is a compare of the old value with b, an add carries when
+    // the result is smaller than b. Besides ZF / SF (written against zero above) these conditions
+    // need that.
+    bool plusRhs = false;
+    if (p.flags == FlagEffect::Result && shape == Shape::Zero && (p.op == Op::Sub || p.op == Op::Add) &&
+        !sameVariable(p.dst, p.b) && cond != Cond::E && cond != Cond::NE && cond != Cond::S && cond != Cond::NS) {
+        if (p.op == Op::Sub) {
+            // Old value: `a`, or the result plus b when the result replaced it.
+            const bool inPlace = sameVariable(p.dst, p.a);
+            lhs = inPlace ? p.dst : p.a;
+            plusRhs = inPlace;
+            rhs = p.b;
+            shape = Shape::Compare;
+        } else if (cond == Cond::B || cond == Cond::AE) {
+            lhs = p.dst;
+            rhs = p.b;
+            shape = Shape::Compare;
+        }
+    }
     // The operands must still hold the values the flags were computed from.
     for (const Operand* o : {&lhs, &rhs}) {
         if (o->kind == Operand::Kind::Xmm) {
@@ -308,6 +329,7 @@ Condition resolveCondition(const Block& block, std::size_t index) {
         c.rel = rel;
         c.lhs = lhs;
         c.rhs = rhs;
+        c.lhsPlusRhs = plusRhs;
         return c;
     };
     auto fixed = [&](Rel rel) {
@@ -361,7 +383,7 @@ Condition resolveCondition(const Block& block, std::size_t index) {
                 case Cond::NS: return make(Rel::SGe);
                 default: break;
             }
-            if (p.flags == FlagEffect::Result) return unknown;
+            if (p.flags == FlagEffect::Result || p.flags == FlagEffect::ResultKeepCF) return unknown;
             switch (cond) {
                 case Cond::L: return make(Rel::SLt);
                 case Cond::GE: return make(Rel::SGe);
