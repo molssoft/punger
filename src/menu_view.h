@@ -9,7 +9,7 @@
 
 // A View that renders a Menu and navigates it with keys.
 //
-//   Up / Down  move the highlight (wraps around)
+//   Up / Down  move the highlight (stops at the first / last item)
 //   Enter      run the highlighted item (or close the view if it is an exit item)
 //   Escape     close the view without selecting, unless escapeCloses is false
 //

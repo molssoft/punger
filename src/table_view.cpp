@@ -12,7 +12,7 @@ constexpr const char* kReset = "\x1b[0m";
 constexpr const char* kGreen = "\x1b[32m";
 constexpr std::size_t kGap = 3;         // spaces between columns
 constexpr std::size_t kPrefix = 3;      // "   " or " > " in front of each row
-constexpr std::size_t kMinFirstCol = 8;
+constexpr std::size_t kMinCol = 4;      // columns are never squeezed below this
 
 bool isContinuation(char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; }
 
@@ -71,19 +71,38 @@ TableView::TableView(Terminal& terminal, std::vector<Column> columns, std::vecto
     widths_ = naturalWidths_;
 }
 
-// Make the table fit the screen by narrowing the first column if needed.
+// Make the table fit the screen. Narrow columns keep their natural width; the wide ones
+// are capped at a common maximum chosen so that everything fits (cells are cut with "...").
 void TableView::fitWidths(int screenWidth) {
     widths_ = naturalWidths_;
     if (widths_.empty()) return;
 
-    std::size_t total = kPrefix + 1;  // +1: trailing space of the highlighted row
-    for (std::size_t c = 0; c < widths_.size(); ++c) total += widths_[c] + (c > 0 ? kGap : 0);
-
     const std::size_t screen = screenWidth > 0 ? static_cast<std::size_t>(screenWidth) : 80;
-    if (total > screen) {
-        const std::size_t excess = total - screen;
-        const std::size_t target = widths_[0] > excess ? widths_[0] - excess : 0;
-        widths_[0] = std::max(kMinFirstCol, std::min(widths_[0], target));
+    // +1: trailing space of the highlighted row
+    const std::size_t overhead = kPrefix + 1 + kGap * (widths_.size() - 1);
+    const std::size_t budget = screen > overhead + widths_.size() * kMinCol
+                                   ? screen - overhead
+                                   : widths_.size() * kMinCol;
+
+    auto sumWithCap = [&](std::size_t cap) {
+        std::size_t sum = 0;
+        for (std::size_t w : naturalWidths_) sum += std::min(w, cap);
+        return sum;
+    };
+    if (sumWithCap(~std::size_t{0}) <= budget) return;
+
+    // Largest cap that still fits the budget.
+    std::size_t cap = kMinCol;
+    while (sumWithCap(cap + 1) <= budget) ++cap;
+
+    // Hand the leftover space to the capped columns, leftmost first.
+    std::size_t spare = budget - sumWithCap(cap);
+    for (std::size_t c = 0; c < widths_.size(); ++c) {
+        widths_[c] = std::min(naturalWidths_[c], cap);
+        if (spare > 0 && naturalWidths_[c] > cap) {
+            ++widths_[c];
+            --spare;
+        }
     }
 }
 
@@ -123,89 +142,106 @@ void TableView::onShow() {
     selection_.reset();
     outcome_ = Outcome::Cancelled;
 
-    const int screenWidth = terminal().width();
-    fitWidths(screenWidth);
-
-    if (!heading_.empty()) {
-        out << tail(heading_, static_cast<std::size_t>(std::max(screenWidth - 1, 4))) << '\n';
-    }
-
-    // Column header and separator.
-    out << "   " << format({}, true) << '\n';
-    std::size_t total = 0;
-    for (std::size_t c = 0; c < widths_.size(); ++c) total += widths_[c] + (c > 0 ? kGap : 0);
-    out << "   " << std::string(total, '-') << '\n';
-
-    if (rows_.empty()) {
-        out << "   (nothing to show)\n";
-        terminal().waitForKey();
-        return;
-    }
-
-    // Rows that fit: screen height minus app bar, heading, column header, separator,
-    // and one spare line so the screen never scrolls.
-    const std::size_t above = 1 + (heading_.empty() ? 0 : 1) + 2;
-    const std::size_t height = static_cast<std::size_t>(std::max(terminal().height(), 1));
-    const std::size_t available = height > above + 1 ? height - above - 1 : 1;
-    const std::size_t visible = std::min(rows_.size(), std::max<std::size_t>(available, 1));
-
-    std::size_t selected = std::min(initial_, rows_.size() - 1);
+    std::size_t selected = initial_;
     std::size_t top = 0;
-    auto scrollIntoView = [&] {
-        if (selected < top) top = selected;
-        if (selected >= top + visible) top = selected + 1 - visible;
-    };
-    scrollIntoView();
+    bool firstPass = true;
 
-    out << kHideCursor;
-    drawRows(selected, top, visible, false);
-
-    const std::size_t last = rows_.size() - 1;
+    // One pass per window size: a resize starts over with the new dimensions.
     while (true) {
-        switch (terminal().readKey()) {
-            case Key::Up:
-                selected = selected == 0 ? last : selected - 1;
-                break;
-            case Key::Down:
-                selected = selected == last ? 0 : selected + 1;
-                break;
-            case Key::PageUp:
-                selected = selected > visible ? selected - visible : 0;
-                break;
-            case Key::PageDown:
-                selected = std::min(last, selected + visible);
-                break;
-            case Key::Home:
-                selected = 0;
-                break;
-            case Key::End:
-                selected = last;
-                break;
-            case Key::Enter:
-                selection_ = selected;
-                outcome_ = Outcome::Selected;
-                out << kShowCursor;
-                return;
-            case Key::Backspace:
-                if (backspaceEnabled_) {
-                    outcome_ = Outcome::Back;
-                    out << kShowCursor;
-                    return;
-                }
-                continue;
-            case Key::Escape:
-                if (escapeCloses_) {
-                    out << kShowCursor;
-                    return;
-                }
-                continue;
-            case Key::Eof:
-                out << kShowCursor;
-                return;
-            case Key::Other:
-                continue;
+        if (!firstPass) resetScreen();
+        firstPass = false;
+
+        const int screenWidth = terminal().width();
+        fitWidths(screenWidth);
+
+        if (!heading_.empty()) {
+            out << tail(heading_, static_cast<std::size_t>(std::max(screenWidth - 1, 4))) << '\n';
         }
+
+        // Column header and separator.
+        out << "   " << format({}, true) << '\n';
+        std::size_t total = 0;
+        for (std::size_t c = 0; c < widths_.size(); ++c) total += widths_[c] + (c > 0 ? kGap : 0);
+        out << "   " << std::string(total, '-') << '\n';
+
+        if (rows_.empty()) {
+            out << "   (nothing to show)\n";
+            terminal().waitForKey();
+            return;
+        }
+
+        // Rows that fit: screen height minus app bar, heading, column header, separator,
+        // and one spare line so the screen never scrolls.
+        const std::size_t above = 1 + (heading_.empty() ? 0 : 1) + 2;
+        const std::size_t height = static_cast<std::size_t>(std::max(terminal().height(), 1));
+        const std::size_t available = height > above + 1 ? height - above - 1 : 1;
+        const std::size_t visible = std::min(rows_.size(), std::max<std::size_t>(available, 1));
+
+        selected = std::min(selected, rows_.size() - 1);
+        auto scrollIntoView = [&] {
+            top = std::min(top, rows_.size() - visible);  // no blank space below the last row
+            if (selected < top) top = selected;
+            if (selected >= top + visible) top = selected + 1 - visible;
+        };
         scrollIntoView();
-        drawRows(selected, top, visible, true);
+
+        out << kHideCursor;
+        drawRows(selected, top, visible, false);
+
+        const std::size_t last = rows_.size() - 1;
+        bool resized = false;
+        while (!resized) {
+            switch (terminal().readKey()) {
+                case Key::Up:
+                    selected = selected == 0 ? 0 : selected - 1;
+                    break;
+                case Key::Down:
+                    selected = selected == last ? last : selected + 1;
+                    break;
+                case Key::PageUp:
+                    selected = selected > visible ? selected - visible : 0;
+                    break;
+                case Key::PageDown:
+                    selected = std::min(last, selected + visible);
+                    break;
+                case Key::Home:
+                    selected = 0;
+                    break;
+                case Key::End:
+                    selected = last;
+                    break;
+                case Key::Enter:
+                    selection_ = selected;
+                    outcome_ = Outcome::Selected;
+                    out << kShowCursor;
+                    return;
+                case Key::Backspace:
+                    if (backspaceEnabled_) {
+                        outcome_ = Outcome::Back;
+                        out << kShowCursor;
+                        return;
+                    }
+                    continue;
+                case Key::Escape:
+                    if (escapeCloses_) {
+                        out << kShowCursor;
+                        return;
+                    }
+                    continue;
+                case Key::Eof:
+                    out << kShowCursor;
+                    return;
+                case Key::Resize:
+                    resized = true;
+                    continue;
+                case Key::Left:
+                case Key::Right:
+                case Key::Tab:
+                case Key::Other:
+                    continue;
+            }
+            scrollIntoView();
+            drawRows(selected, top, visible, true);
+        }
     }
 }

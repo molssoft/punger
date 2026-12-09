@@ -9,6 +9,7 @@ namespace {
 
 constexpr const char* kBrowser = "browser";
 constexpr const char* kLastFolder = "last_folder";
+constexpr const char* kSelectedFile = "selected_file";
 
 std::string toUtf8(const fs::path& p) {
     const auto u = p.u8string();
@@ -38,10 +39,14 @@ Settings Settings::load(const fs::path& path) {
 
     const std::string folder = s.ini_.getString(kBrowser, kLastFolder);
     if (!folder.empty()) s.lastFolder = fromUtf8(folder);
+
+    const std::string file = s.ini_.getString(kBrowser, kSelectedFile);
+    if (!file.empty()) s.selectedFile = fromUtf8(file);
     return s;
 }
 
 bool Settings::save() {
     if (!lastFolder.empty()) ini_.set(kBrowser, kLastFolder, toUtf8(lastFolder));
+    if (!selectedFile.empty()) ini_.set(kBrowser, kSelectedFile, toUtf8(selectedFile));
     return ini_.save(path_);
 }

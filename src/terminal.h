@@ -23,9 +23,10 @@ public:
     int width() const { return width_(); }
     int height() const { return height_(); }
 
-    // Clear the screen and move the cursor to the top-left corner.
+    // Clear the screen and the scrollback buffer (so earlier views cannot be scrolled back to),
+    // and move the cursor to the top-left corner.
     void clear() const {
-        out_ << "\x1b[2J\x1b[H";
+        out_ << "\x1b[2J\x1b[3J\x1b[H";
         out_.flush();
     }
 
@@ -42,7 +43,7 @@ public:
     // Print a prompt and block until any key is pressed.
     void waitForKey(const std::string& prompt = "Press any key to continue...") const {
         out_ << '\n' << prompt << std::flush;
-        readKey_();
+        while (readKey_() == Key::Resize) {}  // a resize is not a key press
         out_ << '\n';
     }
 

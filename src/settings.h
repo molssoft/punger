@@ -9,6 +9,7 @@
 //
 //   [browser]
 //   last_folder = C:\Data\binaries
+//   selected_file = C:\Data\binaries\app.exe
 //
 // Missing or damaged files give the defaults. Entries this version doesn't know
 // about are kept when saving.
@@ -23,6 +24,9 @@ public:
 
     // Last folder a file was picked from (empty if none yet).
     std::filesystem::path lastFolder;
+
+    // File chosen with "Open binary" (empty if none yet).
+    std::filesystem::path selectedFile;
 
 private:
     std::filesystem::path path_;

@@ -1,7 +1,7 @@
 #include "console.h"
 
-#include <conio.h>
 #include <cstdio>
+#include <cstdlib>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -9,8 +9,25 @@
 
 namespace console {
 
+namespace {
+DWORD g_originalInputMode = 0;
+bool g_inputModeSaved = false;
+void restoreInputMode() {
+    if (g_inputModeSaved) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), g_originalInputMode);
+}
+}  // namespace
+
 void init() {
     SetConsoleOutputCP(CP_UTF8);  // volume labels and file names may be non-ASCII
+    // Raw key input (no line editing, Ctrl+C arrives as a key) plus window size events.
+    // The console keeps this mode after we exit, so put it back.
+    const HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    if (hin != INVALID_HANDLE_VALUE && GetConsoleMode(hin, &g_originalInputMode)) {
+        g_inputModeSaved = true;
+        std::atexit(restoreInputMode);
+        SetConsoleMode(hin, (g_originalInputMode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) |
+                                ENABLE_WINDOW_INPUT);
+    }
     const HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
@@ -35,27 +52,37 @@ int height() {
 }
 
 Key readKey() {
-    const int c = _getch();
-    switch (c) {
-        case 13: return Key::Enter;
-        case 27: return Key::Escape;
-        case 8: return Key::Backspace;
-        case 3:  // Ctrl+C
-        case 26: // Ctrl+Z
-        case EOF: return Key::Eof;
-        case 0:
-        case 0xE0: {  // extended key: second code follows
-            switch (_getch()) {
-                case 72: return Key::Up;
-                case 80: return Key::Down;
-                case 73: return Key::PageUp;
-                case 81: return Key::PageDown;
-                case 71: return Key::Home;
-                case 79: return Key::End;
-                default: return Key::Other;
-            }
+    static const HANDLE in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                         nullptr, OPEN_EXISTING, 0, nullptr);
+    if (in == INVALID_HANDLE_VALUE) return Key::Eof;
+
+    while (true) {
+        INPUT_RECORD rec;
+        DWORD count = 0;
+        if (!ReadConsoleInputW(in, &rec, 1, &count) || count == 0) return Key::Eof;
+
+        if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) return Key::Resize;
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
+
+        const KEY_EVENT_RECORD& key = rec.Event.KeyEvent;
+        if (key.uChar.UnicodeChar == 3 || key.uChar.UnicodeChar == 26) return Key::Eof;  // Ctrl+C, Ctrl+Z
+        switch (key.wVirtualKeyCode) {
+            case VK_RETURN: return Key::Enter;
+            case VK_ESCAPE: return Key::Escape;
+            case VK_BACK: return Key::Backspace;
+            case VK_TAB: return Key::Tab;
+            case VK_UP: return Key::Up;
+            case VK_DOWN: return Key::Down;
+            case VK_LEFT: return Key::Left;
+            case VK_RIGHT: return Key::Right;
+            case VK_PRIOR: return Key::PageUp;
+            case VK_NEXT: return Key::PageDown;
+            case VK_HOME: return Key::Home;
+            case VK_END: return Key::End;
+            case VK_SHIFT: case VK_CONTROL: case VK_MENU: case VK_CAPITAL: case VK_NUMLOCK: case VK_SCROLL:
+                continue;  // modifiers alone are not keys
+            default: return Key::Other;
         }
-        default: return Key::Other;
     }
 }
 

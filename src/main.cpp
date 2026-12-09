@@ -1,16 +1,26 @@
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <vector>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <system_error>
 
+#include "analysis.h"
 #include "console.h"
+#include "disassembly.h"
 #include "drive_picker.h"
 #include "file_browser.h"
 #include "file_info.h"
+#include "hex_view.h"
 #include "menu.h"
 #include "menu_view.h"
 #include "message_view.h"
+#include "pe_info.h"
 #include "settings.h"
+#include "table_view.h"
 #include "terminal.h"
 
 // The file chosen with "Open binary". While it is set, the main menu also offers "Show file info".
@@ -23,6 +33,14 @@ std::string toUtf8(const std::filesystem::path& p) {
     return std::string(u.begin(), u.end());
 }
 
+// Only .dll and .exe files can be opened (case-insensitive).
+bool isSupportedBinary(const std::filesystem::path& p) {
+    std::string ext = toUtf8(p.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".dll" || ext == ".exe";
+}
+
 }  // namespace
 
 int main() {
@@ -30,6 +48,14 @@ int main() {
     Terminal terminal(std::cout, console::readKey, console::width, console::height);
 
     Settings settings = Settings::load();
+
+    // Restore the file from the previous run, if it is still there.
+    {
+        std::error_code ec;
+        if (!settings.selectedFile.empty() && std::filesystem::is_regular_file(settings.selectedFile, ec)) {
+            g_selectedFile = settings.selectedFile;
+        }
+    }
 
     // Pick a file, starting in the last used folder. Returns without changing
     // g_selectedFile if the user backs out.
@@ -57,21 +83,212 @@ int main() {
             if (result.kind == BrowseResult::Kind::Cancelled) return;
             if (result.kind == BrowseResult::Kind::AboveRoot) continue;
 
+            if (!isSupportedBinary(result.file)) {
+                MessageView(terminal, "Only .dll and .exe files are supported:\n" + toUtf8(result.file.filename()))
+                    .show();
+                startFolder = result.file.parent_path();  // back to the browser, same folder
+                continue;
+            }
+
             g_selectedFile = result.file;
             settings.lastFolder = result.file.parent_path();
+            settings.selectedFile = result.file;
             settings.save();
             return;
         }
     };
 
     // Rebuilt every time the main menu is drawn, so it follows g_selectedFile.
+    // PE data of the selected file, parsed once per file rather than on every redraw.
+    std::filesystem::path peFile;
+    std::optional<PeInfo> pe;
+    std::string peError;
+    auto loadPe = [&] {
+        if (peFile != *g_selectedFile) {
+            peFile = *g_selectedFile;
+            pe = PeInfo::read(peFile, peError);
+        }
+    };
+
+    // Analysis of the selected file: the saved sidecar if it still matches the binary,
+    // otherwise a fresh one seeded from the PE headers (and saved).
+    // Discovery then follows the code from the known functions and records the calls it finds.
+    std::filesystem::path analysisFile;
+    Analysis analysis;
+    std::unique_ptr<Disassembly> disassembly;
+    auto loadAnalysis = [&] {
+        if (analysisFile == *g_selectedFile) return;
+        analysisFile = *g_selectedFile;
+        disassembly.reset();
+        analysis = Analysis();
+        const auto sidecar = Analysis::sidecarPath(analysisFile);
+        std::string error;
+        bool fresh = false;
+        if (auto saved = Analysis::load(sidecar, error); saved && saved->matches(analysisFile)) {
+            analysis = std::move(*saved);
+        } else if (pe) {
+            analysis.seedFromPe(*pe);
+            analysis.bindTo(analysisFile);
+            fresh = true;
+        }
+        if (pe) {
+            disassembly = std::make_unique<Disassembly>(analysis, *pe, analysisFile);
+            const auto found = disassembly->discover();
+            if (fresh || found.newFunctions + found.prologueFunctions + found.pointerFunctions > 0) analysis.save(sidecar);
+        }
+    };
+
+    // Opens the hex view with the disassembly column filled in when the file is x64.
+    auto openHex = [&](std::optional<std::uint64_t> mark) {
+        if (pe) loadAnalysis();
+        HexView(terminal, *g_selectedFile, mark, disassembly.get()).show();
+    };
+
     auto buildMainMenu = [&] {
         Menu menu(g_selectedFile ? "File: " + toUtf8(g_selectedFile->filename()) : "");
         menu.add("Open binary", openBinary);
         if (g_selectedFile) {
+            loadPe();
+            menu.add("Show hex view", [&] { openHex(std::nullopt); });
             menu.add("Show file info", [&] {
-                MessageView(terminal, describeFile(*g_selectedFile)).show();
+                std::string text = describeFile(*g_selectedFile);
+                if (pe) {
+                    text += "\n" + pe->describe();
+                } else {
+                    text += "\nCannot read binary info: " + peError + "\n";
+                }
+                MessageView(terminal, text).show();
             });
+
+            if (pe) {
+                loadAnalysis();
+                menu.add("Show functions (" + std::to_string(analysis.functions().size()) + ")", [&] {
+                    if (analysis.functions().empty()) {
+                        MessageView(terminal, "No functions known yet.").show();
+                        return;
+                    }
+                    auto hex8 = [](std::uint32_t v) {
+                        char buf[16];
+                        std::snprintf(buf, sizeof buf, "%08X", v);
+                        return std::string(buf);
+                    };
+                    std::vector<TableView::Row> rows;
+                    std::vector<std::uint32_t> rvas;
+                    for (const auto& [rva, f] : analysis.functions()) {
+                        rows.push_back({hex8(rva), toString(f.source), f.name.empty() ? "sub_" + hex8(rva) : f.name});
+                        rvas.push_back(rva);
+                    }
+                    // Enter opens the hex view at the function; Esc returns here.
+                    std::size_t selected = 0;
+                    while (true) {
+                        TableView view(terminal, {{"RVA", TableView::Align::Right}, {"Source"}, {"Name"}}, rows);
+                        view.setHeading("Functions of " + toUtf8(g_selectedFile->filename()) +
+                                        "   (Enter: show in hex view)");
+                        view.setInitialSelection(selected);
+                        view.show();
+                        if (!view.selection()) break;
+                        selected = *view.selection();
+                        if (auto offset = pe->rvaToFileOffset(rvas[selected]))
+                            openHex(*offset);
+                        else
+                            MessageView(terminal, "This function has no data in the file.").show();
+                    }
+                });
+
+                menu.add("Show sections (" + std::to_string(pe->sections().size()) + ")", [&] {
+                    const auto& sections = pe->sections();
+                    if (sections.empty()) {
+                        MessageView(terminal, "This file has no sections.").show();
+                        return;
+                    }
+                    auto hex8 = [](std::uint32_t v) {
+                        char buf[16];
+                        std::snprintf(buf, sizeof buf, "%08X", v);
+                        return std::string(buf);
+                    };
+                    std::vector<TableView::Row> rows;
+                    for (const SectionInfo& sec : sections) {
+                        rows.push_back({sec.name, hex8(sec.virtualAddress), hex8(sec.virtualSize), hex8(sec.rawOffset),
+                                        hex8(sec.rawSize), sec.flags()});
+                    }
+                    // Enter opens the hex view at the start of the section's data; Esc returns here.
+                    std::size_t selected = 0;
+                    while (true) {
+                        TableView view(terminal,
+                                       {{"Name"},
+                                        {"RVA", TableView::Align::Right},
+                                        {"Virtual size", TableView::Align::Right},
+                                        {"File offset", TableView::Align::Right},
+                                        {"Raw size", TableView::Align::Right},
+                                        {"Flags"}},
+                                       rows);
+                        view.setHeading("Sections of " + toUtf8(g_selectedFile->filename()) +
+                                        "   (Enter: show in hex view)");
+                        view.setInitialSelection(selected);
+                        view.show();
+                        if (!view.selection()) break;
+                        selected = *view.selection();
+                        if (sections[selected].rawSize == 0)
+                            MessageView(terminal, "This section has no data in the file.").show();
+                        else
+                            openHex(static_cast<std::uint64_t>(sections[selected].rawOffset));
+                    }
+                });
+
+                menu.add("Show imports (" + std::to_string(pe->imports().size()) + ")", [&] {
+                    const auto& imports = pe->imports();
+                    if (imports.empty()) {
+                        MessageView(terminal, "This file imports no functions.").show();
+                        return;
+                    }
+                    std::vector<TableView::Row> rows;
+                    for (const ImportedFunction& f : imports) {
+                        rows.push_back({f.dll, f.name.empty() ? "#" + std::to_string(f.ordinal) : f.name});
+                    }
+                    TableView view(terminal, {{"DLL"}, {"Function"}}, std::move(rows));
+                    view.setHeading("Imports of " + toUtf8(g_selectedFile->filename()));
+                    view.show();
+                });
+
+                menu.add("Show exports (" + std::to_string(pe->exports().size()) + ")", [&] {
+                    const auto& exports = pe->exports();
+                    if (exports.empty()) {
+                        MessageView(terminal, "This file exports no functions.").show();
+                        return;
+                    }
+                    std::vector<TableView::Row> rows;
+                    for (const ExportedFunction& f : exports) {
+                        char rva[16] = "";
+                        if (f.rva) std::snprintf(rva, sizeof rva, "%08X", f.rva);
+                        rows.push_back({std::to_string(f.ordinal), f.name.empty() ? "(no name)" : f.name,
+                                        f.forwarder.empty() ? rva : "-> " + f.forwarder});
+                    }
+                    // Enter on an export opens the hex view at its code; Esc returns here.
+                    std::size_t selected = 0;
+                    while (true) {
+                        TableView view(terminal,
+                                       {{"Ordinal", TableView::Align::Right}, {"Name"}, {"RVA / forwarded to"}},
+                                       rows);
+                        view.setHeading("Exports of " + toUtf8(g_selectedFile->filename()) +
+                                        "   (Enter: show in hex view)");
+                        view.setInitialSelection(selected);
+                        view.show();
+                        if (!view.selection()) break;
+                        selected = *view.selection();
+
+                        const ExportedFunction& f = exports[selected];
+                        const auto offset = f.forwarder.empty() ? pe->rvaToFileOffset(f.rva) : std::nullopt;
+                        if (!offset) {
+                            MessageView(terminal, f.forwarder.empty()
+                                                      ? "This export has no data in the file."
+                                                      : "This export is forwarded to " + f.forwarder + ".")
+                                .show();
+                            continue;
+                        }
+                        openHex(*offset);
+                    }
+                });
+            }
         }
         menu.addExit();
         return menu;

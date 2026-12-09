@@ -44,15 +44,15 @@ void MenuView::onShow() {
         draw(selected, false);
 
         // Navigate until Enter (act) or Escape / end of input (close).
-        bool acted = false;
-        while (!acted) {
+        bool acted = false, resized = false;
+        while (!acted && !resized) {
             switch (terminal().readKey()) {
                 case Key::Up:
-                    selected = (selected + items.size() - 1) % items.size();
+                    if (selected > 0) --selected;
                     draw(selected, true);
                     break;
                 case Key::Down:
-                    selected = (selected + 1) % items.size();
+                    if (selected + 1 < items.size()) ++selected;
                     draw(selected, true);
                     break;
                 case Key::Enter:
@@ -67,6 +67,12 @@ void MenuView::onShow() {
                 case Key::Eof:
                     out << kShowCursor;
                     return;
+                case Key::Resize:
+                    resized = true;
+                    break;
+                case Key::Left:
+                case Key::Right:
+                case Key::Tab:
                 case Key::PageUp:
                 case Key::PageDown:
                 case Key::Home:
@@ -75,6 +81,11 @@ void MenuView::onShow() {
                 case Key::Other:
                     break;
             }
+        }
+
+        if (resized) {
+            resetScreen();  // new window size: draw everything again
+            continue;
         }
 
         out << kShowCursor;

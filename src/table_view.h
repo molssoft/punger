@@ -10,14 +10,14 @@
 // A View that shows rows in aligned columns and lets the user pick one.
 // Reusable for any list: drives, files, ...
 //
-//   Up / Down        move the highlight (wraps around)
+//   Up / Down        move the highlight (stops at the first / last row)
 //   PgUp / PgDn      move one page, Home / End jump to the first / last row
 //   Enter            choose the highlighted row; selection() then returns its index
 //   Escape           close without choosing (selection() is empty), unless escapeCloses is false
 //   Backspace        close with Outcome::Back, if enabled with setBackspaceEnabled()
 //
 // If there are more rows than fit on screen the list scrolls. Cells wider than the
-// screen are shortened with "..." (the first column gives way first).
+// screen are shortened with "..." (narrow columns keep their width, wide ones share a common cap).
 class TableView : public View {
 public:
     enum class Align { Left, Right };
