@@ -15,6 +15,7 @@
 #include "console.h"
 #include "disassembly.h"
 #include "drive_picker.h"
+#include "exporter.h"
 #include "file_browser.h"
 #include "file_info.h"
 #include "hex_view.h"
@@ -49,7 +50,8 @@ bool isSupportedBinary(const std::filesystem::path& p) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) return exporter::runCommandLine(argc, argv);
     console::init();
     Terminal terminal(std::cout, console::readKey, console::width, console::height, console::typedChar);
 
@@ -125,23 +127,7 @@ int main() {
     auto loadAnalysis = [&] {
         if (analysisFile == *g_selectedFile) return;
         analysisFile = *g_selectedFile;
-        disassembly.reset();
-        analysis = Analysis();
-        const auto sidecar = Analysis::sidecarPath(analysisFile);
-        std::string error;
-        bool fresh = false;
-        if (auto saved = Analysis::load(sidecar, error); saved && saved->matches(analysisFile)) {
-            analysis = std::move(*saved);
-        } else if (pe) {
-            analysis.seedFromPe(*pe);
-            analysis.bindTo(analysisFile);
-            fresh = true;
-        }
-        if (pe) {
-            disassembly = std::make_unique<Disassembly>(analysis, *pe, analysisFile);
-            const auto found = disassembly->discover();
-            if (fresh || found.newFunctions + found.prologueFunctions + found.pointerFunctions > 0) analysis.save(sidecar);
-        }
+        exporter::prepare(analysisFile, pe ? &*pe : nullptr, analysis, disassembly);
     };
 
     // Opens the hex view with the disassembly column filled in when the file is x64.
@@ -276,105 +262,41 @@ int main() {
 
                 // Writes one file per function to <punger.exe dir>/<binary name><suffix>/<rva>_<name><ext>,
                 // with the text `render` gives for it.
-                using Render = std::function<std::string(const ir::Function&, const ir::Namer&)>;
                 auto exportFunctions = [&](const std::string& what, const std::string& suffix, const std::string& ext,
-                                           const Render& render) {
+                                           const exporter::Render& render) {
                     if (!disassembly || analysis.functions().empty()) {
                         MessageView(terminal, "No functions known yet.").show();
                         return;
                     }
                     const std::filesystem::path dir =
                         console::executableDir() / (g_selectedFile->filename().string() + suffix);
-                    std::error_code ec;
-                    std::filesystem::create_directories(dir, ec);
-                    if (ec) {
-                        MessageView(terminal, "Cannot create " + toUtf8(dir) + ": " + ec.message()).show();
+                    std::ostream& out_ = terminal.out();
+                    out_ << '\n';
+                    const exporter::Result r = exporter::exportFunctions(
+                        *pe, analysis, *disassembly, dir, ext, render,
+                        [&](std::size_t done, std::size_t total, std::size_t written, std::size_t skipped,
+                            const std::string& current) {
+                            out_ << "\x1b[2K\rExporting " << what << ": " << done << " / " << total << " (" << written
+                                 << " written, " << skipped << " skipped) " << current << std::flush;
+                        });
+                    out_ << '\n';
+                    if (!r.error.empty()) {
+                        MessageView(terminal, r.error).show();
                         return;
                     }
-                    auto hex8 = [](std::uint32_t v) {
-                        char buf[16];
-                        std::snprintf(buf, sizeof buf, "%08X", v);
-                        return std::string(buf);
-                    };
-                    // Earlier exports of a different build leave files nothing will overwrite: remove the
-                    // ones this export would have made (<8 hex digits>_*<ext>) and leave everything else.
-                    std::size_t removed = 0;
-                    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-                        const std::string n = toUtf8(entry.path().filename());
-                        const bool ours = n.size() > 13 && n[8] == '_' && n.ends_with(ext) &&
-                                          std::all_of(n.begin(), n.begin() + 8, [](unsigned char c) { return std::isxdigit(c); });
-                        std::error_code rc;
-                        if (ours && entry.is_regular_file(rc) && std::filesystem::remove(entry.path(), rc)) ++removed;
-                    }
-                    const std::uint64_t base = pe->imageBase();
-                    const Lifter lifter(*disassembly, analysis, base);
-                    const ir::Namer namer = [&](std::uint64_t va) -> std::string {
-                        if (va < base || va - base > 0xFFFFFFFFull) return {};
-                        const auto rva = static_cast<std::uint32_t>(va - base);
-                        const Function* f = analysis.functionAt(rva);
-                        if (!f) return {};
-                        return f->name.empty() ? "sub_" + hex8(rva) : f->name;
-                    };
-                    std::size_t written = 0, skipped = 0, failed = 0, done = 0;
-                    const std::size_t total = analysis.functions().size();
-                    std::ostream& out_ = terminal.out();
-                    // The log is flushed before each step, so after a crash its last line names the function
-                    // (and the stage) that was being worked on.
-                    const std::filesystem::path logPath = dir / "export.log";
-                    std::ofstream log(logPath, std::ios::trunc);
-                    std::string current;
-                    auto progress = [&] {
-                        out_ << "\x1b[2K\rExporting " << what << ": " << done << " / " << total << " (" << written
-                             << " written, " << skipped << " skipped) " << current << std::flush;
-                    };
-                    out_ << '\n';
-                    progress();
-                    for (const auto& [rva, f] : analysis.functions()) {
-                        current = hex8(rva);
-                        if (done++ % 16 == 0) progress();
-                        log << current << " lift" << std::endl;
-                        const auto fn = lifter.lift(rva);
-                        if (!fn) {
-                            ++skipped;  // no code at the start (e.g. forwarders, undiscovered code)
-                            continue;
-                        }
-                        std::string name = f.name.empty() ? "sub_" + hex8(rva) : f.name;
-                        for (char& c : name)
-                            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != '-') c = '_';
-                        log << current << " render " << name << std::endl;
-                        std::string text;
-                        try {
-                            text = render(*fn, namer);
-                        } catch (const std::exception& e) {
-                            log << current << " exception: " << e.what() << std::endl;
-                            ++failed;
-                            continue;
-                        }
-                        log << current << " write" << std::endl;
-                        std::ofstream out(dir / (hex8(rva) + "_" + name + ext), std::ios::binary);
-                        out << text;
-                        if (out) ++written; else ++failed;
-                    }
-                    current.clear();
-                    log << "done" << std::endl;
-                    progress();
-                    out_ << '\n';
-                    std::string text = "Wrote " + std::to_string(written) + " functions to\n" + toUtf8(dir) + "\n";
-                    if (removed) text += std::to_string(removed) + " files of an earlier export removed\n";
-                    text += "Log: " + toUtf8(logPath) + "\n";
-                    if (skipped) text += std::to_string(skipped) + " skipped (no code to lift)\n";
-                    if (failed) text += std::to_string(failed) + " failed (see export.log)\n";
+                    std::string text = "Wrote " + std::to_string(r.written) + " functions to\n" + toUtf8(dir) + "\n";
+                    if (r.removed) text += std::to_string(r.removed) + " files of an earlier export removed\n";
+                    text += "Log: " + toUtf8(r.logPath) + "\n";
+                    if (r.skipped) text += std::to_string(r.skipped) + " skipped (no code to lift)\n";
+                    if (r.failed) text += std::to_string(r.failed) + " failed (see export.log)\n";
                     MessageView(terminal, text).show();
                 };
                 // exportFunctions is local to this block, which is gone when the entry runs: capture it by copy.
                 menu.add("Export IR code", [&, exportFunctions] {
-                    exportFunctions("IR", "_ir", ".txt",
-                                    [](const ir::Function& fn, const ir::Namer& namer) { return ir::toString(fn, namer); });
+                    exportFunctions("IR", "_ir", ".txt", exporter::irRenderer());
                 });
                 menu.add("Export C code", [&, exportFunctions] {
-                    exportFunctions("C", "_c", ".c", [](const ir::Function& fn, const ir::Namer& namer) {
-                        return ccode::toString(ccode::build(fn, namer));
-                    });
+                    exportFunctions("C", "_c", ".c", exporter::cRenderer());
                 });
 
                 menu.add("Show sections (" + std::to_string(pe->sections().size()) + ")", [&] {

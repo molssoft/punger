@@ -142,6 +142,7 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
     out.entry = f.entry;
     out.name = f.name;
     const ir::Frame frame = ir::analyzeFrame(f);
+    int condCount = 0;
     // The entry block goes first, as the code starts there; the others keep their address order.
     std::vector<std::size_t> order;
     for (std::size_t i = 0; i < f.blocks.size(); ++i)
@@ -175,9 +176,34 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
         }
         std::vector<std::vector<std::uint64_t>> extra(b.insts.size());
         findFoldedCompares(b, folded, extra);
+        // A branch whose flags were set earlier in the block but whose compared operand was changed
+        // since cannot say its condition in the operands it has now. The condition is evaluated into
+        // a variable right after the instruction that set the flags, and the branch tests that.
+        std::vector<std::vector<Stmt>> after(b.insts.size());
+        std::vector<std::string> condVar(b.insts.size());
+        for (std::size_t i = 0; i < b.insts.size(); ++i) {
+            const ir::Op op = b.insts[i].op;
+            if (op != ir::Op::Br && op != ir::Op::SetCC && op != ir::Op::CMov) continue;
+            if (ir::resolveCondition(f, bi, i).rel != ir::Rel::Unknown) continue;
+            std::size_t j = i;
+            while (j > 0 && b.insts[j - 1].flags == ir::FlagEffect::None) --j;
+            if (j == 0 || frame.at(bi, j - 1) != ir::FrameKind::None) continue;
+            ir::Block pair;
+            pair.insts = {b.insts[j - 1], b.insts[i]};
+            const ir::Condition c = ir::resolveCondition(pair, 1);
+            if (c.rel == ir::Rel::Unknown) continue;
+            condVar[i] = "cond" + std::to_string(++condCount);
+            Stmt d;
+            d.text = condVar[i] + " = (" + ir::toString(c) + ");";
+            d.srcAddrs = {b.insts[j - 1].addr};
+            after[j - 1].push_back(std::move(d));
+        }
         for (std::size_t i = 0; i < b.insts.size(); ++i) {
             const ir::Inst& in = b.insts[i];
-            if (folded[i]) continue;
+            if (folded[i]) {
+                for (Stmt& d : after[i]) out.lines.push_back(std::move(d));
+                continue;
+            }
             const ir::FrameKind k = frame.at(bi, i);
             if (k == ir::FrameKind::None) {
                 Stmt s;
@@ -200,7 +226,13 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
                     }
                     s.text = s.text.substr(0, s.text.size() - 1) + "(" + args + ");";
                 }
+                if (!condVar[i].empty()) {
+                    const std::size_t open = s.text.find("(?");
+                    const std::size_t close = open == std::string::npos ? open : s.text.find(')', open);
+                    if (close != std::string::npos) s.text.replace(open, close - open + 1, "(" + condVar[i] + ")");
+                }
                 out.lines.push_back(std::move(s));
+                for (Stmt& d : after[i]) out.lines.push_back(std::move(d));
                 continue;
             }
             const bool isEpilogue = k == ir::FrameKind::RestoreReg || k == ir::FrameKind::FrameFree;
