@@ -73,6 +73,8 @@ public:
                 break;
             case Op::Add: case Op::Sub: case Op::Mul: case Op::And: case Op::Or: case Op::Xor:
             case Op::Shl: case Op::Shr: case Op::Sar: case Op::Rol: case Op::Ror: case Op::Adc: case Op::Sbb:
+            case Op::MulHiU: case Op::MulHiS:
+            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv:
             case Op::SDiv: case Op::UDiv: case Op::SRem: case Op::URem:
                 // xor r, r and sub r, r zero the register without reading it.
                 if (!((in.op == Op::Xor || in.op == Op::Sub) && in.a.kind == Operand::Kind::Reg &&
@@ -82,7 +84,7 @@ public:
                 }
                 write(in, s);
                 break;
-            case Op::Cmp: case Op::Test:
+            case Op::Cmp: case Op::Test: case Op::Bt: case Op::FCmp:
                 read(in.a, s);
                 read(in.b, s);
                 break;
@@ -103,8 +105,8 @@ public:
             case Op::Intrinsic:
                 if (in.dst.isNone()) {  // cpuid, rep stos: implicit registers, assume the argument ones change
                     s.unwritten = 0;
-                } else {                // cmpxchg: reads the comparand (dst), the memory and the source
-                    read(in.dst, s);
+                } else {
+                    if (in.a.kind == Operand::Kind::Mem) read(in.dst, s);  // cmpxchg / xadd: dst is an input too
                     read(in.a, s);
                     noteStack(in.a, s);
                     read(in.b, s);

@@ -58,7 +58,14 @@ int height() {
     return 30;
 }
 
+namespace {
+wchar_t g_typed = 0;
+}
+
+wchar_t typedChar() { return g_typed; }
+
 Key readKey() {
+    g_typed = 0;
     static const HANDLE in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                          nullptr, OPEN_EXISTING, 0, nullptr);
     if (in == INVALID_HANDLE_VALUE) return Key::Eof;
@@ -72,6 +79,12 @@ Key readKey() {
         if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
 
         const KEY_EVENT_RECORD& key = rec.Event.KeyEvent;
+        {
+            // A printable character, but not a Ctrl+letter combination (AltGr reports Ctrl+Alt).
+            const DWORD ctrl = key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED);
+            const bool alt = (key.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+            g_typed = key.uChar.UnicodeChar >= 32 && (ctrl == 0 || alt) ? key.uChar.UnicodeChar : 0;
+        }
         if (key.uChar.UnicodeChar == 3 || key.uChar.UnicodeChar == 26) return Key::Eof;  // Ctrl+C, Ctrl+Z
         switch (key.wVirtualKeyCode) {
             case VK_RETURN: return Key::Enter;

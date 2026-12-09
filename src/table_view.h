@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -15,6 +16,8 @@
 //   Enter            choose the highlighted row; selection() then returns its index
 //   Escape           close without choosing (selection() is empty), unless escapeCloses is false
 //   Backspace        close with Outcome::Back, if enabled with setBackspaceEnabled()
+//   typing           highlights the first row whose first column starts with what was typed
+//                    (case-insensitive; the typed text starts over after a second without typing)
 //
 // If there are more rows than fit on screen the list scrolls. Cells wider than the
 // screen are shortened with "..." (narrow columns keep their width, wide ones share a common cap).
@@ -62,6 +65,7 @@ protected:
 private:
     std::string format(const Row& row, bool header) const;
     void fitWidths(int screenWidth);
+    bool typeAhead(std::size_t& selected);
     void drawRows(std::size_t selected, std::size_t top, std::size_t visible, bool redraw) const;
 
     std::vector<Column> columns_;
@@ -75,4 +79,6 @@ private:
     bool backspaceEnabled_ = false;
     Outcome outcome_ = Outcome::Cancelled;
     std::optional<std::size_t> selection_;
+    std::u32string typed_;                       // type-ahead text
+    std::chrono::steady_clock::time_point typedAt_;
 };

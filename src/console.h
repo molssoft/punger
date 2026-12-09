@@ -20,5 +20,7 @@ std::filesystem::path executableDir();
 
 // Block until a key is pressed and translate it to a Key.
 Key readKey();
+// The printable character of the key press the last readKey() returned, 0 if it was not one.
+wchar_t typedChar();
 
 }  // namespace console

@@ -49,7 +49,7 @@ bool isSupportedBinary(const std::filesystem::path& p) {
 
 int main() {
     console::init();
-    Terminal terminal(std::cout, console::readKey, console::width, console::height);
+    Terminal terminal(std::cout, console::readKey, console::width, console::height, console::typedChar);
 
     Settings settings = Settings::load();
 

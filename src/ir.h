@@ -38,10 +38,14 @@ enum class Op : std::uint8_t {
     Rol, Ror,                     // dst = a rotated by b
     Adc, Sbb,                     // dst = a + b + CF, a - b - CF (the carry is not modelled)
     SDiv, UDiv, SRem, URem,       // dst = a / b, a % b, signed or unsigned (idiv / div, see below)
+    FAdd, FSub, FMul, FDiv,       // dst = a op b on floating point scalars: an Xmm operand of size 4 (float) or 8 (double)
+    MulHiU, MulHiS,               // dst = upper half of the double-width product a * b (one-operand mul / imul)
     Neg, Not,                     // dst = -a, ~a
     ZExt, SExt, Trunc,            // dst = a, widened (zero / sign) or narrowed to dst's width
     Cmp,      // flags = a - b        (no destination)
     Test,     // flags = a & b        (no destination)
+    Bt,       // CF = bit b of a      (no destination; bt)
+    FCmp,     // flags = a ? b       (no destination; comisd / ucomisd and the single precision forms)
     SetCC,    // dst = cond ? 1 : 0
     CMov,     // if (cond) dst = a
     Jmp,      // goto target
@@ -51,9 +55,10 @@ enum class Op : std::uint8_t {
     Ret,
     Trap,     // int3 / ud2 / hlt: execution does not continue
     Nop,
-    Intrinsic, // dst = text(a, b): cpuid, xgetbv, rdtsc, cmpxchg, rep stos / movs; the operands may be absent.
-              // Without a dst it clobbers the argument registers and memory; with one (cmpxchg) dst is
-              // also read (the comparand), and `a` may be a Mem operand.
+    Intrinsic, // dst = text(a, b): cpuid, xgetbv, rdtsc, syscall, int N, bswap, bsf, bsr, tzcnt, lzcnt, popcnt, cmpxchg, xadd, rep stos / movs; the operands may be absent.
+              // Without a dst it clobbers the argument registers and memory (syscall, int N, cpuid);
+              // with one it is a function of `a` and `b`. When `a` is a Mem operand (cmpxchg, xadd) the
+              // instruction also reads and writes it, and dst is read as well (the comparand / addend).
     Unknown,  // not lifted; `text` holds the original instruction
 };
 
@@ -64,6 +69,8 @@ enum class FlagEffect : std::uint8_t {
     None,     // leaves them alone
     Compare,  // flags describe the comparison a ? b           (Cmp)
     Test,     // flags describe a & b, CF = OF = 0              (Test)
+    Bit,      // CF is bit b of a, the others are not modelled  (Bt)
+    FCompare, // ZF, PF, CF describe the floating point comparison a ? b (FCmp)
     Logic,    // flags describe the result, CF = OF = 0         (and, or, xor)
     Result,   // ZF and SF describe the result; CF/OF not modelled (add, sub, inc, dec, neg)
     Clobber,  // flags are changed in a way that is not modelled (shifts, mul, calls, ...)
@@ -84,7 +91,7 @@ struct Operand {
     Kind kind = Kind::None;
     std::uint8_t size = 0;   // bytes: 1, 2, 4 or 8
     bool high8 = false;      // Reg only: ah, ch, dh, bh
-    std::uint8_t reg = 0;    // Xmm: register number, size is 16. Reg: 0 = rax, 1 = rcx, 2 = rdx, 3 = rbx, 4 = rsp, 5 = rbp, 6 = rsi, 7 = rdi, 8..15 = r8..r15
+    std::uint8_t reg = 0;    // Xmm: register number, size 16 (all of it), 8 (a double, or the low 64 bits) or 4 (a float / the low 32 bits). Reg: 0 = rax, 1 = rcx, 2 = rdx, 3 = rbx, 4 = rsp, 5 = rbp, 6 = rsi, 7 = rdi, 8..15 = r8..r15
     std::uint32_t temp = 0;  // Temp: number
     std::int64_t imm = 0;    // Imm: the value, sign-extended from `size`
     MemRef mem;              // Mem
@@ -98,8 +105,8 @@ struct Operand {
     static Operand makeTemp(std::uint32_t n, std::uint8_t size) {
         Operand o; o.kind = Kind::Temp; o.temp = n; o.size = size; return o;
     }
-    static Operand makeXmm(std::uint8_t n) {
-        Operand o; o.kind = Kind::Xmm; o.reg = n; o.size = 16; return o;
+    static Operand makeXmm(std::uint8_t n, std::uint8_t size = 16) {
+        Operand o; o.kind = Kind::Xmm; o.reg = n; o.size = size; return o;
     }
     static Operand makeMem(const MemRef& m, std::uint8_t size) {
         Operand o; o.kind = Kind::Mem; o.mem = m; o.size = size; return o;
@@ -149,6 +156,9 @@ enum class Rel : std::uint8_t {
     ULt, UGe, ULe, UGt,
     SLt, SGe, SLe, SGt,
     AndZero, AndNonZero,   // (lhs & rhs) == 0 / != 0
+    BitSet, BitClear,      // bit rhs of lhs is set / clear
+    FEq, FNe, FLt, FGe, FLe, FGt,   // floating point comparisons (comisd; a NaN operand is not told apart)
+    FUnordered, FOrdered,           // either operand is a NaN / neither is
     Always, Never,
     Unknown,               // flags come from somewhere the IR does not know (other block, unmodelled op)
 };

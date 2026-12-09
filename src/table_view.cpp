@@ -1,6 +1,7 @@
 #include "table_view.h"
 
 #include <algorithm>
+#include <cwctype>
 #include <ostream>
 
 namespace {
@@ -53,7 +54,43 @@ std::string tail(const std::string& s, std::size_t width) {
     }
     return "..." + s.substr(i);
 }
+
+// A UTF-8 string as lower-cased code points (invalid bytes are taken as they are).
+std::u32string foldCase(const std::string& s) {
+    std::u32string out;
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const std::size_t len = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        char32_t cp = len == 1 ? c : c & (0xFFu >> (len + 1));
+        for (std::size_t k = 1; k < len && i + k < s.size(); ++k) cp = (cp << 6) | (s[i + k] & 0x3Fu);
+        out.push_back(cp < 0x10000 ? static_cast<char32_t>(std::towlower(static_cast<wint_t>(cp))) : cp);
+        i += len;
+    }
+    return out;
+}
 }  // namespace
+
+// Adds the key just pressed to the type-ahead text and moves `selected` to the first row that starts with it.
+// Returns false if nothing changed (not a character, or no row matches).
+bool TableView::typeAhead(std::size_t& selected) {
+    const wchar_t ch = terminal().typedChar();
+    if (ch == 0) return false;
+    const auto now = std::chrono::steady_clock::now();
+    const bool fresh = typed_.empty() || now - typedAt_ > std::chrono::seconds(1);
+    std::u32string wanted = fresh ? std::u32string() : typed_;
+    wanted.push_back(static_cast<char32_t>(std::towlower(static_cast<wint_t>(ch))));
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        if (rows_[i].empty()) continue;
+        const std::u32string name = foldCase(rows_[i][0]);
+        if (name.compare(0, wanted.size(), wanted) == 0) {
+            typed_ = wanted;
+            typedAt_ = now;
+            selected = i;
+            return true;
+        }
+    }
+    return false;
+}
 
 TableView::TableView(Terminal& terminal, std::vector<Column> columns, std::vector<Row> rows,
                      bool escapeCloses)
@@ -191,7 +228,9 @@ void TableView::onShow() {
         const std::size_t last = rows_.size() - 1;
         bool resized = false;
         while (!resized) {
-            switch (terminal().readKey()) {
+            const Key key = terminal().readKey();
+            if (key != Key::I && key != Key::Other) typed_.clear();
+            switch (key) {
                 case Key::Up:
                     selected = selected == 0 ? 0 : selected - 1;
                     break;
@@ -237,9 +276,11 @@ void TableView::onShow() {
                 case Key::Left:
                 case Key::Right:
                 case Key::Tab:
+                    continue;
                 case Key::I:
                 case Key::Other:
-                    continue;
+                    if (!typeAhead(selected)) continue;
+                    break;
             }
             scrollIntoView();
             drawRows(selected, top, visible, true);

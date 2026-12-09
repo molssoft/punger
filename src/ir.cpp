@@ -82,7 +82,7 @@ std::string memText(const MemRef& m, std::uint8_t size, bool withSize) {
 bool sameVariable(const Operand& x, const Operand& y) {
     if (x.kind != y.kind) return false;
     if (x.kind == Operand::Kind::Reg) return x.reg == y.reg && x.size == y.size && x.high8 == y.high8;
-    if (x.kind == Operand::Kind::Xmm) return x.reg == y.reg;
+    if (x.kind == Operand::Kind::Xmm) return x.reg == y.reg && x.size == y.size;
     if (x.kind == Operand::Kind::Temp) return x.temp == y.temp;
     return false;
 }
@@ -91,7 +91,9 @@ bool sameVariable(const Operand& x, const Operand& y) {
 bool writesReg(const Inst& inst, std::uint8_t reg) {
     if (inst.op == Op::Unknown || inst.op == Op::Call) return true;
     if (inst.op == Op::Intrinsic && inst.dst.isNone()) return true;
-    if (inst.op == Op::Store || inst.op == Op::Cmp || inst.op == Op::Test) return false;
+    if (inst.op == Op::Store || inst.op == Op::Cmp || inst.op == Op::Test || inst.op == Op::Bt ||
+        inst.op == Op::FCmp)
+        return false;
     return inst.dst.kind == Operand::Kind::Reg && inst.dst.reg == reg;
 }
 
@@ -134,6 +136,13 @@ const char* toString(Op op) {
         case Op::UDiv: return "udiv";
         case Op::SRem: return "srem";
         case Op::URem: return "urem";
+        case Op::FAdd: return "fadd";
+        case Op::FSub: return "fsub";
+        case Op::FMul: return "fmul";
+        case Op::FDiv: return "fdiv";
+        case Op::FCmp: return "fcmp";
+        case Op::MulHiU: return "mulhiu";
+        case Op::MulHiS: return "mulhis";
         case Op::Neg: return "neg";
         case Op::Not: return "not";
         case Op::ZExt: return "zext";
@@ -141,6 +150,7 @@ const char* toString(Op op) {
         case Op::Trunc: return "trunc";
         case Op::Cmp: return "cmp";
         case Op::Test: return "test";
+        case Op::Bt: return "bt";
         case Op::SetCC: return "setcc";
         case Op::CMov: return "cmov";
         case Op::Jmp: return "jmp";
@@ -186,7 +196,7 @@ std::string toString(const Operand& o) {
         case Operand::Kind::Imm: return number(o.imm);
         case Operand::Kind::Temp: return "t" + std::to_string(o.temp);
         case Operand::Kind::Mem: return memText(o.mem, o.size, true);
-        case Operand::Kind::Xmm: return "xmm" + std::to_string(o.reg);
+        case Operand::Kind::Xmm: return "xmm" + std::to_string(o.reg) + (o.size == 8 ? ".f64" : o.size == 4 ? ".f32" : "");
     }
     return "?";
 }
@@ -206,6 +216,16 @@ std::string toString(const Condition& c) {
         case Rel::SGt: return l + " >s " + r;
         case Rel::AndZero: return "(" + l + " & " + r + ") == 0";
         case Rel::AndNonZero: return "(" + l + " & " + r + ") != 0";
+        case Rel::FEq: return l + " ==f " + r;
+        case Rel::FNe: return l + " !=f " + r;
+        case Rel::FLt: return l + " <f " + r;
+        case Rel::FGe: return l + " >=f " + r;
+        case Rel::FLe: return l + " <=f " + r;
+        case Rel::FGt: return l + " >f " + r;
+        case Rel::FUnordered: return "unordered(" + l + ", " + r + ")";
+        case Rel::FOrdered: return "!unordered(" + l + ", " + r + ")";
+        case Rel::BitSet: return "bit " + r + " of " + l + " is set";
+        case Rel::BitClear: return "bit " + r + " of " + l + " is clear";
         case Rel::Always: return "true";
         case Rel::Never: return "false";
         case Rel::Unknown: return "?";
@@ -227,7 +247,7 @@ Condition resolveCondition(const Block& block, std::size_t index) {
 
     // The operands the condition will be written in terms of.
     Operand lhs, rhs = Operand::makeImm(0, 0);
-    enum class Shape { Compare, Zero, TestAnd } shape = Shape::Zero;
+    enum class Shape { Compare, Zero, TestAnd, BitTest, FloatCompare } shape = Shape::Zero;
     switch (p.flags) {
         case FlagEffect::Compare:
             lhs = p.a;
@@ -238,6 +258,16 @@ Condition resolveCondition(const Block& block, std::size_t index) {
             lhs = p.a;
             rhs = p.b;
             shape = sameVariable(p.a, p.b) ? Shape::Zero : Shape::TestAnd;
+            break;
+        case FlagEffect::FCompare:
+            lhs = p.a;
+            rhs = p.b;
+            shape = Shape::FloatCompare;
+            break;
+        case FlagEffect::Bit:
+            lhs = p.a;
+            rhs = p.b;
+            shape = Shape::BitTest;
             break;
         case FlagEffect::Logic:
         case FlagEffect::Result:
@@ -251,6 +281,12 @@ Condition resolveCondition(const Block& block, std::size_t index) {
 
     // The operands must still hold the values the flags were computed from.
     for (const Operand* o : {&lhs, &rhs}) {
+        if (o->kind == Operand::Kind::Xmm) {
+            for (std::size_t k = j + 1; k < index; ++k) {
+                const Inst& q = block.insts[k];
+                if (q.dst.kind == Operand::Kind::Xmm && q.dst.reg == o->reg) return unknown;
+            }
+        }
         if (o->kind != Operand::Kind::Reg) continue;
         for (std::size_t k = j + 1; k < index; ++k)
             if (writesReg(block.insts[k], o->reg)) return unknown;
@@ -284,6 +320,22 @@ Condition resolveCondition(const Block& block, std::size_t index) {
                 case Cond::G: return make(Rel::SGt);
                 default: return unknown;
             }
+        case Shape::FloatCompare:
+            switch (cond) {
+                case Cond::E: return make(Rel::FEq);
+                case Cond::NE: return make(Rel::FNe);
+                case Cond::B: return make(Rel::FLt);
+                case Cond::AE: return make(Rel::FGe);
+                case Cond::BE: return make(Rel::FLe);
+                case Cond::A: return make(Rel::FGt);
+                case Cond::P: return make(Rel::FUnordered);
+                case Cond::NP: return make(Rel::FOrdered);
+                default: return unknown;
+            }
+        case Shape::BitTest:
+            if (cond == Cond::B) return make(Rel::BitSet);
+            if (cond == Cond::AE) return make(Rel::BitClear);
+            return unknown;
         case Shape::TestAnd:
             if (cond == Cond::E) return make(Rel::AndZero);
             if (cond == Cond::NE) return make(Rel::AndNonZero);
@@ -339,6 +391,12 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
         case Op::Shl: return binary("<<");
         case Op::Shr: return binary(">>");
         case Op::Sar: return binary(">>s");
+        case Op::FAdd: return binary("+");
+        case Op::FSub: return binary("-");
+        case Op::FMul: return binary("*");
+        case Op::FDiv: return binary("/");
+        case Op::MulHiU: return d + " = mulhi_u(" + a + ", " + b + ")";
+        case Op::MulHiS: return d + " = mulhi_s(" + a + ", " + b + ")";
         case Op::Rol: return d + " = rol(" + a + ", " + b + ")";
         case Op::Ror: return d + " = ror(" + a + ", " + b + ")";
         case Op::Adc: return d + " = adc(" + a + ", " + b + ")";
@@ -354,6 +412,8 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
         case Op::Trunc: return d + " = trunc(" + a + ")";
         case Op::Cmp: return "cmp " + a + ", " + b;
         case Op::Test: return "test " + a + ", " + b;
+        case Op::Bt: return "bt " + a + ", " + b;
+        case Op::FCmp: return "fcmp " + a + ", " + b;
         case Op::SetCC: {
             const Condition c = resolveCondition(block, index);
             return d + " = (" + (c.rel == Rel::Unknown ? std::string("?") + toString(in.cond) : toString(c)) + ")";

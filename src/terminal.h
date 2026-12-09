@@ -13,15 +13,20 @@ class Terminal {
 public:
     using KeyReader = std::function<Key()>;
     using WidthReader = std::function<int()>;
+    using CharReader = std::function<wchar_t()>;
 
     Terminal(std::ostream& out, KeyReader readKey, WidthReader width = [] { return 80; },
-             WidthReader height = [] { return 30; })
-        : out_(out), readKey_(std::move(readKey)), width_(std::move(width)), height_(std::move(height)) {}
+             WidthReader height = [] { return 30; },
+             CharReader typedChar = [] { return wchar_t{0}; })
+        : out_(out), readKey_(std::move(readKey)), width_(std::move(width)), height_(std::move(height)),
+          typedChar_(std::move(typedChar)) {}
 
     std::ostream& out() const { return out_; }
     Key readKey() const { return readKey_(); }
     int width() const { return width_(); }
     int height() const { return height_(); }
+    // The printable character of the last key read, 0 if it was not one (see Key::I and Key::Other).
+    wchar_t typedChar() const { return typedChar_(); }
 
     // Clear the screen and the scrollback buffer (so earlier views cannot be scrolled back to),
     // and move the cursor to the top-left corner.
@@ -52,4 +57,5 @@ private:
     KeyReader readKey_;
     WidthReader width_;
     WidthReader height_;
+    CharReader typedChar_;
 };
