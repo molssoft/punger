@@ -62,6 +62,7 @@ set_target_properties(sqlite3 PROPERTIES C_STANDARD 11)
 add_executable(punger
     src/main.cpp
     src/analysis.cpp
+    src/c_code.cpp
     src/disassembly.cpp
     src/console.cpp
     src/database.cpp
@@ -71,6 +72,7 @@ add_executable(punger
     src/drive_picker.cpp
     src/file_browser.cpp
     src/file_info.cpp
+    src/frame.cpp
     src/hex_view.cpp
     src/ir.cpp
     src/lifter.cpp

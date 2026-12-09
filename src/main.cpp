@@ -4,12 +4,14 @@
 #include <vector>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <system_error>
 
 #include "analysis.h"
+#include "c_code.h"
 #include "console.h"
 #include "disassembly.h"
 #include "drive_picker.h"
@@ -272,14 +274,17 @@ int main() {
                     }
                 });
 
-                menu.add("Export IR code", [&] {
+                // Writes one file per function to <punger.exe dir>/<binary name><suffix>/<rva>_<name><ext>,
+                // with the text `render` gives for it.
+                using Render = std::function<std::string(const ir::Function&, const ir::Namer&)>;
+                auto exportFunctions = [&](const std::string& what, const std::string& suffix, const std::string& ext,
+                                           const Render& render) {
                     if (!disassembly || analysis.functions().empty()) {
                         MessageView(terminal, "No functions known yet.").show();
                         return;
                     }
-                    // <punger.exe dir>/<binary name>_ir/<rva>_<name>.txt, one file per function.
                     const std::filesystem::path dir =
-                        console::executableDir() / (g_selectedFile->filename().string() + "_ir");
+                        console::executableDir() / (g_selectedFile->filename().string() + suffix);
                     std::error_code ec;
                     std::filesystem::create_directories(dir, ec);
                     if (ec) {
@@ -292,11 +297,11 @@ int main() {
                         return std::string(buf);
                     };
                     // Earlier exports of a different build leave files nothing will overwrite: remove the
-                    // ones this export would have made (<8 hex digits>_*.txt) and leave everything else.
+                    // ones this export would have made (<8 hex digits>_*<ext>) and leave everything else.
                     std::size_t removed = 0;
                     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
                         const std::string n = toUtf8(entry.path().filename());
-                        const bool ours = n.size() > 13 && n[8] == '_' && n.ends_with(".txt") &&
+                        const bool ours = n.size() > 13 && n[8] == '_' && n.ends_with(ext) &&
                                           std::all_of(n.begin(), n.begin() + 8, [](unsigned char c) { return std::isxdigit(c); });
                         std::error_code rc;
                         if (ours && entry.is_regular_file(rc) && std::filesystem::remove(entry.path(), rc)) ++removed;
@@ -314,7 +319,7 @@ int main() {
                     const std::size_t total = analysis.functions().size();
                     std::ostream& out_ = terminal.out();
                     auto progress = [&] {
-                        out_ << "\x1b[2K\rExporting IR: " << done << " / " << total << " (" << written
+                        out_ << "\x1b[2K\rExporting " << what << ": " << done << " / " << total << " (" << written
                              << " written, " << skipped << " skipped)" << std::flush;
                     };
                     out_ << '\n';
@@ -329,8 +334,8 @@ int main() {
                         std::string name = f.name.empty() ? "sub_" + hex8(rva) : f.name;
                         for (char& c : name)
                             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != '-') c = '_';
-                        std::ofstream out(dir / (hex8(rva) + "_" + name + ".txt"), std::ios::binary);
-                        out << ir::toString(*fn, namer);
+                        std::ofstream out(dir / (hex8(rva) + "_" + name + ext), std::ios::binary);
+                        out << render(*fn, namer);
                         if (out) ++written; else ++failed;
                     }
                     progress();
@@ -340,6 +345,15 @@ int main() {
                     if (skipped) text += std::to_string(skipped) + " skipped (no code to lift)\n";
                     if (failed) text += std::to_string(failed) + " could not be written\n";
                     MessageView(terminal, text).show();
+                };
+                menu.add("Export IR code", [&] {
+                    exportFunctions("IR", "_ir", ".txt",
+                                    [](const ir::Function& fn, const ir::Namer& namer) { return ir::toString(fn, namer); });
+                });
+                menu.add("Export C code", [&] {
+                    exportFunctions("C", "_c", ".c", [](const ir::Function& fn, const ir::Namer& namer) {
+                        return ccode::toString(ccode::build(fn, namer));
+                    });
                 });
 
                 menu.add("Show sections (" + std::to_string(pe->sections().size()) + ")", [&] {
