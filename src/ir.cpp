@@ -238,16 +238,30 @@ std::string toString(const Condition& c) {
     return "?";
 }
 
+std::size_t flagProducer(const Block& block, std::size_t index) {
+    // inc / dec (the only add / sub with ZeroSign) leave CF alone: for a condition that reads only
+    // CF the producer is the instruction before them.
+    const Cond c = block.insts[index].cond;
+    const bool onlyCarry = c == Cond::B || c == Cond::AE;
+    std::size_t j = index;
+    while (j > 0) {
+        const Inst& q = block.insts[j - 1];
+        const bool transparent = q.flags == FlagEffect::None ||
+                                 (onlyCarry && q.flags == FlagEffect::ZeroSign && (q.op == Op::Add || q.op == Op::Sub));
+        if (!transparent) return j - 1;
+        --j;
+    }
+    return kNoProducer;
+}
+
 Condition resolveCondition(const Block& block, std::size_t index) {
     Condition unknown;
     if (index >= block.insts.size()) return unknown;
     const Cond cond = block.insts[index].cond;
 
-    // The nearest earlier instruction that touches the flags.
-    std::size_t j = index;
-    while (j > 0 && block.insts[j - 1].flags == FlagEffect::None) --j;
-    if (j == 0) return unknown;  // flags come from another block
-    --j;
+    // The nearest earlier instruction that sets the flags the condition reads.
+    const std::size_t j = flagProducer(block, index);
+    if (j == kNoProducer) return unknown;  // flags come from another block
     const Inst& p = block.insts[j];
 
     // cmpxchg sets ZF when it stored: "equal" says whether the exchange happened.
@@ -380,8 +394,11 @@ Condition resolveCondition(const Block& block, std::size_t index) {
             if (cond == Cond::AE) return make(Rel::BitClear);
             return unknown;
         case Shape::TestAnd:
-            if (cond == Cond::E) return make(Rel::AndZero);
-            if (cond == Cond::NE) return make(Rel::AndNonZero);
+            // CF = 0: below-or-equal is ZF, above its negation.
+            if (cond == Cond::E || cond == Cond::BE) return make(Rel::AndZero);
+            if (cond == Cond::NE || cond == Cond::A) return make(Rel::AndNonZero);
+            if (cond == Cond::B) return fixed(Rel::Never);
+            if (cond == Cond::AE) return fixed(Rel::Always);
             return unknown;
         case Shape::Zero: {
             // "lhs vs 0". Test and logic ops have CF = OF = 0, so every condition is expressible;
@@ -539,9 +556,12 @@ struct PathCollector {
         for (const std::size_t pi : preds) {
             if (--budget < 0) { ok = false; break; }
             const Block& p = f.blocks[pi];
-            std::size_t j = p.insts.size();
-            while (j > 0 && p.insts[j - 1].flags == FlagEffect::None) --j;
-            if (j > 0) {
+            Block probe;
+            probe.insts = p.insts;
+            probe.insts.push_back(consumer);
+            const std::size_t prod = flagProducer(probe, p.insts.size());
+            if (prod != kNoProducer) {
+                const std::size_t j = prod + 1;
                 Block pair;
                 pair.insts = {p.insts[j - 1], consumer};
                 const Condition c = resolveCondition(pair, 1);

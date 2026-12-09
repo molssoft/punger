@@ -179,6 +179,10 @@ struct Condition {
 // is in another block, does not model the flags the condition needs, or one of its operands was
 // overwritten before the consumer.
 Condition resolveCondition(const Block& block, std::size_t index);
+// Index of the instruction before `block.insts[index]` (a flag consumer) that set the flags it
+// reads, or kNoProducer when they come from before the block.
+constexpr std::size_t kNoProducer = static_cast<std::size_t>(-1);
+std::size_t flagProducer(const Block& block, std::size_t index);
 // The same for `f.blocks[bi].insts[index]`; when the flags are set before the block, also looks
 // back through the blocks that lead into it: it resolves if every way in gives the same comparison
 // (not in functions with indirect jumps, not past the entry, within a bounded search).

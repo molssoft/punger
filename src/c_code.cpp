@@ -110,10 +110,9 @@ void findFoldedCompares(const ir::Block& b, std::vector<bool>& dropped,
         const ir::Op op = b.insts[i].op;
         if (op != ir::Op::Br && op != ir::Op::SetCC && op != ir::Op::CMov) continue;
         if (ir::resolveCondition(b, i).rel == ir::Rel::Unknown) continue;
-        std::size_t j = i;
-        while (j > 0 && b.insts[j - 1].flags == ir::FlagEffect::None) --j;
-        if (j == 0) continue;
-        consumers[j - 1].push_back(i);
+        const std::size_t j = ir::flagProducer(b, i);
+        if (j == ir::kNoProducer) continue;
+        consumers[j].push_back(i);
     }
     for (std::size_t j = 0; j < n; ++j) {
         const ir::Op op = b.insts[j].op;
@@ -215,18 +214,17 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
             const ir::Op op = b.insts[i].op;
             if (op != ir::Op::Br && op != ir::Op::SetCC && op != ir::Op::CMov) continue;
             if (ir::resolveCondition(f, bi, i).rel != ir::Rel::Unknown) continue;
-            std::size_t j = i;
-            while (j > 0 && b.insts[j - 1].flags == ir::FlagEffect::None) --j;
-            if (j == 0 || frame.at(bi, j - 1) != ir::FrameKind::None) continue;
+            const std::size_t j = ir::flagProducer(b, i);
+            if (j == ir::kNoProducer || frame.at(bi, j) != ir::FrameKind::None) continue;
             ir::Block pair;
-            pair.insts = {b.insts[j - 1], b.insts[i]};
+            pair.insts = {b.insts[j], b.insts[i]};
             const ir::Condition c = ir::resolveCondition(pair, 1);
             if (c.rel == ir::Rel::Unknown) continue;
             condVar[i] = "cond" + std::to_string(++condCount);
             Stmt d;
             d.text = condVar[i] + " = (" + ir::toString(c) + ");";
-            d.srcAddrs = {b.insts[j - 1].addr};
-            after[j - 1].push_back(std::move(d));
+            d.srcAddrs = {b.insts[j].addr};
+            after[j].push_back(std::move(d));
         }
         for (std::size_t i = 0; i < b.insts.size(); ++i) {
             const ir::Inst& in = b.insts[i];
