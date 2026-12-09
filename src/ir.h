@@ -21,8 +21,8 @@
 //  - idiv / div become a quotient and a remainder (SDiv + SRem, UDiv + URem) of the accumulator
 //    by the divisor, then written to rax and rdx. This is only done when the block shows that rdx
 //    is the sign extension of the accumulator (cdq / cqo / cwd right before idiv) or zero (before
-//    div), so the dividend is the accumulator alone. Any other division, a real rdx:rax one
-//    included, and the 8-bit forms are not lifted (Op::Unknown).
+//    div), so the dividend is the accumulator alone. Any other 16/32/64-bit division joins rdx:rax into
+//    a double-width temporary first (Concat) and divides that. The 8-bit forms are not lifted (Op::Asm).
 //  - Flags are lazy. Nothing materializes ZF/SF/CF/OF. An instruction that sets flags says so
 //    in `Inst::flags`; a consumer (Br, SetCC, CMov) is resolved to a comparison on demand with
 //    resolveCondition(), which looks back to the instruction that produced the flags.
@@ -40,11 +40,12 @@ enum class Op : std::uint8_t {
     SDiv, UDiv, SRem, URem,       // dst = a / b, a % b, signed or unsigned (idiv / div, see below)
     FAdd, FSub, FMul, FDiv,       // dst = a op b on floating point scalars: an Xmm operand of size 4 (float) or 8 (double)
     MulHiU, MulHiS,               // dst = upper half of the double-width product a * b (one-operand mul / imul)
+    Concat,                       // dst = a:b, a double-width value, a the upper half (rdx:rax before a division)
     Neg, Not,                     // dst = -a, ~a
     ZExt, SExt, Trunc,            // dst = a, widened (zero / sign) or narrowed to dst's width
     Cmp,      // flags = a - b        (no destination)
     Test,     // flags = a & b        (no destination)
-    Bt,       // CF = bit b of a      (no destination; bt)
+    Bt,       // CF = bit b of a      (no destination; bt). `a` may be a Mem operand: a bit string at that address
     FCmp,     // flags = a ? b       (no destination; comisd / ucomisd and the single precision forms)
     SetCC,    // dst = cond ? 1 : 0
     CMov,     // if (cond) dst = a
@@ -59,7 +60,8 @@ enum class Op : std::uint8_t {
               // Without a dst it clobbers the argument registers and memory (syscall, int N, cpuid);
               // with one it is a function of `a` and `b`. When `a` is a Mem operand (cmpxchg, xadd) the
               // instruction also reads and writes it, and dst is read as well (the comparand / addend).
-    Unknown,  // not lifted; `text` holds the original instruction
+    Asm,      // not lifted: kept as it was. `text` is the instruction, `raw` its bytes in hex. It is assumed to
+              // clobber the flags, the argument registers and memory.
 };
 
 enum class Cond : std::uint8_t { None, O, NO, B, AE, E, NE, BE, A, S, NS, P, NP, L, GE, LE, G };
@@ -123,7 +125,8 @@ struct Inst {
     std::uint64_t addr = 0;                // address of the machine instruction this came from
     std::uint64_t target = 0;              // Jmp, Br: the address jumped to
     bool external = false;                 // Jmp: target lies outside this function (a tail call)
-    std::string text;                      // Unknown: the original instruction
+    std::string text;                      // Asm: the original instruction; Intrinsic: its name
+    std::string raw;                       // Asm: the instruction's bytes, "66 0F 73 D8 08"
 };
 
 // Straight-line code: entered at the top, left at the bottom. The last instruction is a

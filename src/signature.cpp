@@ -74,7 +74,7 @@ public:
             case Op::Add: case Op::Sub: case Op::Mul: case Op::And: case Op::Or: case Op::Xor:
             case Op::Shl: case Op::Shr: case Op::Sar: case Op::Rol: case Op::Ror: case Op::Adc: case Op::Sbb:
             case Op::MulHiU: case Op::MulHiS:
-            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv:
+            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv: case Op::Concat:
             case Op::SDiv: case Op::UDiv: case Op::SRem: case Op::URem:
                 // xor r, r and sub r, r zero the register without reading it.
                 if (!((in.op == Op::Xor || in.op == Op::Sub) && in.a.kind == Operand::Kind::Reg &&
@@ -103,8 +103,12 @@ public:
                 s.unwritten = 0;  // the argument registers are clobbered by the callee
                 break;
             case Op::Intrinsic:
-                if (in.dst.isNone()) {  // cpuid, rep stos: implicit registers, assume the argument ones change
-                    s.unwritten = 0;
+                if (in.dst.isNone()) {
+                    read(in.a, s);
+                    noteStack(in.a, s);
+                    read(in.b, s);
+                    // cpuid, syscall, rep stos: implicit registers, assume the argument ones change
+                    if (in.a.kind != Operand::Kind::Mem && in.a.kind != Operand::Kind::Reg) s.unwritten = 0;
                 } else {
                     if (in.a.kind == Operand::Kind::Mem) read(in.dst, s);  // cmpxchg / xadd: dst is an input too
                     read(in.a, s);
@@ -113,7 +117,7 @@ public:
                     write(in, s);
                 }
                 break;
-            case Op::Unknown:
+            case Op::Asm:
                 // Not modelled: it may well write rdx (cqo, idiv), ecx (cpuid) and so on. Assuming it
                 // writes all four avoids inventing arguments; the cost is missing ones read only after it.
                 s.unwritten = 0;

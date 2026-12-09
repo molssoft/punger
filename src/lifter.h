@@ -15,7 +15,7 @@ class Disassembly;
 // of another known function is a tail call (Inst::external), not part of this function.
 // A function is presumed not to run past the start of the next known function: the code is cut
 // there, and a jump to or beyond it counts as a tail call.
-// Instructions the lifter does not model become Op::Unknown, so partial results are still usable.
+// Instructions the lifter does not model become Op::Asm (the original instruction kept as text and bytes), so partial results are still usable.
 //
 // Modelled so far: mov / movzx / movsx / movsxd / lea, add / sub / and / or / xor / inc / dec /
 // neg / not / imul / shifts, cmp / test, push / pop / leave, call / jmp / jcc / ret, setcc / cmovcc,

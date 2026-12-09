@@ -295,7 +295,13 @@ bool Lowerer::lowerBitTest(Op op) {
     if (ops_[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         // Bit number in a register: the mask is 1 << count, which shl takes modulo the width.
         Operand c;
-        if (d.kind != Operand::Kind::Reg || !conv(ops_[1], sz, c) || c.kind != Operand::Kind::Reg) return false;
+        if (!conv(ops_[1], sz, c) || c.kind != Operand::Kind::Reg) return false;
+        if (d.kind == Operand::Kind::Mem) {  // a bit string that can reach beyond [m]
+            Inst& in = add(Op::Intrinsic, {}, d, c, FlagEffect::Clobber);
+            in.text = op == Op::And ? "btr" : op == Op::Or ? "bts" : "btc";
+            return true;
+        }
+        if (d.kind != Operand::Kind::Reg) return false;
         const Operand m = temp(sz);
         add(Op::Mov, m, Operand::makeImm(1, static_cast<std::uint8_t>(sz)));
         add(Op::Shl, m, m, c);
@@ -371,8 +377,7 @@ bool Lowerer::lowerBt() {
     const unsigned sz = ops_[0].size / 8;
     Operand a, b;
     if (!conv(ops_[0], sz, a) || !conv(ops_[1], ops_[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? 1 : sz, b)) return false;
-    if (a.kind == Operand::Kind::Mem && b.kind != Operand::Kind::Imm) return false;  // the bit may lie outside [m]
-    a = val(a);
+    if (a.kind == Operand::Kind::Mem && b.kind == Operand::Kind::Imm) a = val(a);  // a bit inside [m]
     if (b.kind == Operand::Kind::Imm) b = Operand::makeImm(b.imm & (sz * 8 - 1), 1);
     add(Op::Bt, {}, a, b, FlagEffect::Bit);
     return true;
@@ -487,7 +492,7 @@ bool Lowerer::highHalfIsExtension(bool isSigned, unsigned size) const {
     if (!before_) return false;
     for (auto it = before_->rbegin(); it != before_->rend(); ++it) {
         const Inst& p = *it;
-        if (p.op == Op::Call || p.op == Op::Unknown) return false;
+        if (p.op == Op::Call || p.op == Op::Asm) return false;
         const bool writesRdx = p.dst.kind == Operand::Kind::Reg && p.dst.reg == 2;
         const bool writesRax = p.dst.kind == Operand::Kind::Reg && p.dst.reg == 0;
         if (writesRdx) {
@@ -511,15 +516,19 @@ bool Lowerer::highHalfIsExtension(bool isSigned, unsigned size) const {
 bool Lowerer::lowerDivide(Op quotient, Op remainder) {
     const unsigned sz = ops_[0].size / 8;
     if (sz != 2 && sz != 4 && sz != 8) return false;  // 8-bit: ax / x, not lifted
-    if (!highHalfIsExtension(quotient == Op::SDiv, sz)) return false;  // a wider dividend is not modelled
     Operand x;
     if (!conv(ops_[0], sz, x)) return false;
     x = val(x);
     const Operand acc = Operand::makeReg(0, static_cast<std::uint8_t>(sz));
     const Operand rem = Operand::makeReg(2, static_cast<std::uint8_t>(sz));
+    Operand dividend = acc;
+    if (!highHalfIsExtension(quotient == Op::SDiv, sz)) {  // a real rdx:rax dividend
+        dividend = temp(sz * 2);
+        add(Op::Concat, dividend, rem, acc);
+    }
     const Operand q = temp(sz), r = temp(sz);
-    add(quotient, q, acc, x, FlagEffect::Clobber);  // the flags are undefined after a division
-    add(remainder, r, acc, x);
+    add(quotient, q, dividend, x, FlagEffect::Clobber);  // the flags are undefined after a division
+    add(remainder, r, dividend, x);
     add(Op::Mov, acc, q);
     add(Op::Mov, rem, r);
     return true;
@@ -908,13 +917,20 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
                 for (Inst& in : lowerer.out) block.insts.push_back(std::move(in));
             } else {
                 Inst in;
-                in.op = Op::Unknown;
+                in.op = Op::Asm;
                 in.flags = FlagEffect::Clobber;
                 in.addr = va;
                 char text[256] = "?";
                 ZydisFormatterFormatInstruction(&formatter, &d.insn, d.ops, d.insn.operand_count_visible, text,
                                                 sizeof text, va, ZYAN_NULL);
                 in.text = text;
+                const auto code = disassembly_.codeAt(rva);
+                char hex[4];
+                for (std::size_t i = 0; i < d.insn.length && i < code.size(); ++i) {
+                    std::snprintf(hex, sizeof hex, "%02X", static_cast<unsigned>(code[i]));
+                    if (i) in.raw += ' ';
+                    in.raw += hex;
+                }
                 block.insts.push_back(std::move(in));
             }
 

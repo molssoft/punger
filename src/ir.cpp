@@ -89,7 +89,7 @@ bool sameVariable(const Operand& x, const Operand& y) {
 
 // True if `inst` may change register `reg` (any width).
 bool writesReg(const Inst& inst, std::uint8_t reg) {
-    if (inst.op == Op::Unknown || inst.op == Op::Call) return true;
+    if (inst.op == Op::Asm || inst.op == Op::Call) return true;
     if (inst.op == Op::Intrinsic && inst.dst.isNone()) return true;
     if (inst.op == Op::Store || inst.op == Op::Cmp || inst.op == Op::Test || inst.op == Op::Bt ||
         inst.op == Op::FCmp)
@@ -136,6 +136,7 @@ const char* toString(Op op) {
         case Op::UDiv: return "udiv";
         case Op::SRem: return "srem";
         case Op::URem: return "urem";
+        case Op::Concat: return "concat";
         case Op::FAdd: return "fadd";
         case Op::FSub: return "fsub";
         case Op::FMul: return "fmul";
@@ -161,7 +162,7 @@ const char* toString(Op op) {
         case Op::Trap: return "trap";
         case Op::Nop: return "nop";
         case Op::Intrinsic: return "intrinsic";
-        case Op::Unknown: return "unknown";
+        case Op::Asm: return "asm";
     }
     return "?";
 }
@@ -391,6 +392,7 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
         case Op::Shl: return binary("<<");
         case Op::Shr: return binary(">>");
         case Op::Sar: return binary(">>s");
+        case Op::Concat: return d + " = " + a + ":" + b;
         case Op::FAdd: return binary("+");
         case Op::FSub: return binary("-");
         case Op::FMul: return binary("*");
@@ -443,7 +445,8 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
             if (!b.empty()) args += (args.empty() ? "" : ", ") + b;
             return (d.empty() ? "" : d + " = ") + name + "(" + args + ")";
         }
-        case Op::Unknown: return "?? " + in.text;
+        case Op::Asm:
+            return "asm { " + in.text + " }" + (in.raw.empty() ? std::string() : "  // " + in.raw);
     }
     return "?";
 }
