@@ -975,6 +975,7 @@ std::optional<ir::Function> Lifter::lift(std::uint32_t entry) const {
                 ZydisFormatterFormatInstruction(&formatter, &d.insn, d.ops, d.insn.operand_count_visible, text,
                                                 sizeof text, va, ZYAN_NULL);
                 in.text = text;
+                if (in.text == "vzeroupper") in.flags = FlagEffect::None;  // touches neither flags nor GPRs
                 const auto code = disassembly_.codeAt(rva);
                 char hex[4];
                 for (std::size_t i = 0; i < d.insn.length && i < code.size(); ++i) {

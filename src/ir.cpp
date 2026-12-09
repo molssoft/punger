@@ -89,6 +89,7 @@ bool sameVariable(const Operand& x, const Operand& y) {
 
 // True if `inst` may change register `reg` (any width).
 bool writesReg(const Inst& inst, std::uint8_t reg) {
+    if (inst.op == Op::Asm && inst.text == "vzeroupper") return false;  // only touches vector registers
     if (inst.op == Op::Asm || inst.op == Op::Call) return true;
     if (inst.op == Op::Intrinsic && inst.dst.isNone()) return true;
     if (inst.op == Op::Store || inst.op == Op::Cmp || inst.op == Op::Test || inst.op == Op::Bt ||
@@ -502,6 +503,74 @@ Condition resolveCondition(const Function& f, std::size_t bi, std::size_t index)
     const std::vector<Inst> tail(b.insts.begin(), b.insts.begin() + static_cast<std::ptrdiff_t>(index));
     EntryResolver r(f);
     return r.resolve(bi, tail, b.insts[index].cond, 0);
+}
+
+namespace {
+
+// Collects the last flag producer of every path into block `cur` (see resolveConditionPaths).
+struct PathCollector {
+    const Function& f;
+    Inst consumer;
+    int budget = 300;
+    std::vector<bool> onPath;
+    std::vector<FlagPath> found;
+
+    PathCollector(const Function& fn, Cond cond) : f(fn), onPath(fn.blocks.size(), false) {
+        consumer.op = Op::Br;
+        consumer.cond = cond;
+    }
+
+    bool walk(std::size_t cur, int depth) {
+        if (f.blocks[cur].start == f.entry || depth > 8) return false;
+        std::vector<std::size_t> preds;
+        for (std::size_t x = 0; x < f.blocks.size(); ++x) {
+            const Block& xb = f.blocks[x];
+            if (xb.fallthrough && *xb.fallthrough == f.blocks[cur].start) preds.push_back(x);
+            for (const Inst& in : xb.insts)
+                if ((in.op == Op::Br || (in.op == Op::Jmp && !in.external)) && in.target == f.blocks[cur].start)
+                    preds.push_back(x);
+        }
+        if (preds.empty()) return false;
+        std::sort(preds.begin(), preds.end());
+        preds.erase(std::unique(preds.begin(), preds.end()), preds.end());
+
+        onPath[cur] = true;
+        bool ok = true;
+        for (const std::size_t pi : preds) {
+            if (--budget < 0) { ok = false; break; }
+            const Block& p = f.blocks[pi];
+            std::size_t j = p.insts.size();
+            while (j > 0 && p.insts[j - 1].flags == FlagEffect::None) --j;
+            if (j > 0) {
+                Block pair;
+                pair.insts = {p.insts[j - 1], consumer};
+                const Condition c = resolveCondition(pair, 1);
+                if (c.rel == Rel::Unknown) { ok = false; break; }
+                const bool seen = std::any_of(found.begin(), found.end(), [&](const FlagPath& fp) {
+                    return fp.block == pi && fp.inst == j - 1;
+                });
+                if (!seen) found.push_back({pi, j - 1, c});
+            } else if (onPath[pi] || !walk(pi, depth + 1)) {
+                ok = false;
+                break;
+            }
+        }
+        onPath[cur] = false;
+        return ok;
+    }
+};
+
+}  // namespace
+
+std::vector<FlagPath> resolveConditionPaths(const Function& f, std::size_t bi, std::size_t index) {
+    const Block& b = f.blocks[bi];
+    for (std::size_t k = 0; k < index; ++k)
+        if (b.insts[k].flags != FlagEffect::None) return {};
+    for (const Block& x : f.blocks)
+        if (!x.insts.empty() && x.insts.back().op == Op::JmpInd) return {};
+    PathCollector pc(f, b.insts[index].cond);
+    if (!pc.walk(bi, 0)) return {};
+    return std::move(pc.found);
 }
 
 namespace {

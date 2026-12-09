@@ -184,6 +184,20 @@ Condition resolveCondition(const Block& block, std::size_t index);
 // (not in functions with indirect jumps, not past the entry, within a bounded search).
 Condition resolveCondition(const Function& f, std::size_t bi, std::size_t index);
 
+// One way the flags of a consumer can arrive: `f.blocks[block].insts[inst]` is the last flag
+// producer on that path and `cond` the consumer's condition written in that producer's operands
+// (valid right after the producer, whatever happens to the operands later).
+struct FlagPath {
+    std::size_t block = 0, inst = 0;
+    Condition cond;
+};
+
+// For a consumer whose flags come from before its block and that resolveCondition() cannot
+// resolve to one comparison, because the paths in have different producers: finds every producer
+// the flags can come from. Empty unless every path ends in a producer the resolver understands
+// (not in functions with indirect jumps, not past the entry, within a bounded search).
+std::vector<FlagPath> resolveConditionPaths(const Function& f, std::size_t bi, std::size_t index);
+
 // Finds the arguments of `f`: argument registers read before they are written on some path from
 // the entry, and stack slots above the shadow space that are read. Only a lower bound: an argument
 // the function ignores, or one passed on to a callee unchanged, cannot be seen.

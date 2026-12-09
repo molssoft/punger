@@ -143,6 +143,36 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
     out.name = f.name;
     const ir::Frame frame = ir::analyzeFrame(f);
     int condCount = 0;
+    // A branch whose flags arrive from several blocks, each with its own producer, tests one
+    // variable that every producer assigns right after it, from its own operands. Only when every
+    // path ends in a producer the resolver understands.
+    std::vector<std::vector<std::vector<Stmt>>> pathAfter(f.blocks.size());
+    std::vector<std::vector<std::string>> pathVar(f.blocks.size());
+    for (std::size_t bi = 0; bi < f.blocks.size(); ++bi) {
+        pathAfter[bi].resize(f.blocks[bi].insts.size());
+        pathVar[bi].resize(f.blocks[bi].insts.size());
+    }
+    for (std::size_t bi = 0; bi < f.blocks.size(); ++bi) {
+        const ir::Block& b = f.blocks[bi];
+        for (std::size_t i = 0; i < b.insts.size(); ++i) {
+            const ir::Op op = b.insts[i].op;
+            if (op != ir::Op::Br && op != ir::Op::SetCC && op != ir::Op::CMov) continue;
+            if (ir::resolveCondition(f, bi, i).rel != ir::Rel::Unknown) continue;
+            const std::vector<ir::FlagPath> paths = ir::resolveConditionPaths(f, bi, i);
+            if (paths.empty()) continue;
+            bool usable = true;
+            for (const ir::FlagPath& p : paths)
+                if (frame.at(p.block, p.inst) != ir::FrameKind::None) usable = false;
+            if (!usable) continue;
+            pathVar[bi][i] = "cond" + std::to_string(++condCount);
+            for (const ir::FlagPath& p : paths) {
+                Stmt d;
+                d.text = pathVar[bi][i] + " = (" + ir::toString(p.cond) + ");";
+                d.srcAddrs = {f.blocks[p.block].insts[p.inst].addr};
+                pathAfter[p.block][p.inst].push_back(std::move(d));
+            }
+        }
+    }
     // The entry block goes first, as the code starts there; the others keep their address order.
     std::vector<std::size_t> order;
     for (std::size_t i = 0; i < f.blocks.size(); ++i)
@@ -202,6 +232,7 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
             const ir::Inst& in = b.insts[i];
             if (folded[i]) {
                 for (Stmt& d : after[i]) out.lines.push_back(std::move(d));
+                for (Stmt& d : pathAfter[bi][i]) out.lines.push_back(std::move(d));
                 continue;
             }
             const ir::FrameKind k = frame.at(bi, i);
@@ -226,13 +257,15 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
                     }
                     s.text = s.text.substr(0, s.text.size() - 1) + "(" + args + ");";
                 }
-                if (!condVar[i].empty()) {
+                const std::string& var = condVar[i].empty() ? pathVar[bi][i] : condVar[i];
+                if (!var.empty()) {
                     const std::size_t open = s.text.find("(?");
                     const std::size_t close = open == std::string::npos ? open : s.text.find(')', open);
-                    if (close != std::string::npos) s.text.replace(open, close - open + 1, "(" + condVar[i] + ")");
+                    if (close != std::string::npos) s.text.replace(open, close - open + 1, "(" + var + ")");
                 }
                 out.lines.push_back(std::move(s));
                 for (Stmt& d : after[i]) out.lines.push_back(std::move(d));
+                for (Stmt& d : pathAfter[bi][i]) out.lines.push_back(std::move(d));
                 continue;
             }
             const bool isEpilogue = k == ir::FrameKind::RestoreReg || k == ir::FrameKind::FrameFree;
