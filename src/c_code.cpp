@@ -99,6 +99,36 @@ std::vector<std::pair<int, std::size_t>> findCallArgs(const ir::Block& b, std::s
     return found;
 }
 
+// The flag-setting comparisons of `b` that the branches / setcc / cmov after them already say in
+// their own text ("if (eax <s 10) ..."): dropped, their addresses go to those consumers.
+// A comparison stays if the flags may still be read in another block.
+void findFoldedCompares(const ir::Block& b, std::vector<bool>& dropped,
+                        std::vector<std::vector<std::uint64_t>>& extra) {
+    const std::size_t n = b.insts.size();
+    std::vector<std::vector<std::size_t>> consumers(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const ir::Op op = b.insts[i].op;
+        if (op != ir::Op::Br && op != ir::Op::SetCC && op != ir::Op::CMov) continue;
+        if (ir::resolveCondition(b, i).rel == ir::Rel::Unknown) continue;
+        std::size_t j = i;
+        while (j > 0 && b.insts[j - 1].flags == ir::FlagEffect::None) --j;
+        if (j == 0) continue;
+        consumers[j - 1].push_back(i);
+    }
+    for (std::size_t j = 0; j < n; ++j) {
+        const ir::Op op = b.insts[j].op;
+        if (consumers[j].empty() || (op != ir::Op::Cmp && op != ir::Op::Test && op != ir::Op::FCmp && op != ir::Op::Bt))
+            continue;
+        bool laterWriter = false;
+        for (std::size_t k = j + 1; k < n; ++k)
+            if (b.insts[k].flags != ir::FlagEffect::None) laterWriter = true;
+        const bool endsInBr = b.insts[n - 1].op == ir::Op::Br && consumers[j].back() == n - 1;
+        if (!laterWriter && !endsInBr) continue;
+        dropped[j] = true;
+        for (const std::size_t c : consumers[j]) extra[c].push_back(b.insts[j].addr);
+    }
+}
+
 }  // namespace
 
 void addSources(Stmt& s, const std::vector<std::uint64_t>& addrs) {
@@ -112,7 +142,14 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
     out.entry = f.entry;
     out.name = f.name;
     const ir::Frame frame = ir::analyzeFrame(f);
-    for (std::size_t bi = 0; bi < f.blocks.size(); ++bi) {
+    // The entry block goes first, as the code starts there; the others keep their address order.
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < f.blocks.size(); ++i)
+        if (f.blocks[i].start == f.entry) order.push_back(i);
+    for (std::size_t i = 0; i < f.blocks.size(); ++i)
+        if (f.blocks[i].start != f.entry) order.push_back(i);
+    for (std::size_t oi = 0; oi < order.size(); ++oi) {
+        const std::size_t bi = order[oi];
         const ir::Block& b = f.blocks[bi];
         Stmt l;
         l.text = label(b.start);
@@ -136,6 +173,8 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
             callArgs[i] = findCallArgs(b, i, frame, bi);
             for (const auto& arg : callArgs[i]) folded[arg.second] = true;
         }
+        std::vector<std::vector<std::uint64_t>> extra(b.insts.size());
+        findFoldedCompares(b, folded, extra);
         for (std::size_t i = 0; i < b.insts.size(); ++i) {
             const ir::Inst& in = b.insts[i];
             if (folded[i]) continue;
@@ -144,6 +183,7 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
                 Stmt s;
                 s.text = ir::toString(b, i, namer) + ";";
                 s.srcAddrs = {in.addr};
+                addSources(s, extra[i]);
                 if (!callArgs[i].empty()) {
                     int highest = 0;
                     for (const auto& arg : callArgs[i]) highest = std::max(highest, arg.first);
@@ -203,7 +243,9 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
         }
         // The IR shows an implicit fall-through; in C it has to be an explicit jump unless the
         // next block follows directly, which build() cannot tell yet, so say it as a comment.
-        if (b.fallthrough) {
+        // Nothing is said when the next block written is the one control falls into.
+        const bool nextFollows = b.fallthrough && oi + 1 < order.size() && f.blocks[order[oi + 1]].start == *b.fallthrough;
+        if (b.fallthrough && !nextFollows) {
             Stmt s;
             const bool br = !b.insts.empty() && b.insts.back().op == ir::Op::Br;
             s.text = br ? "/* else */ goto loc_" + hexAddr(*b.fallthrough) + ";"
