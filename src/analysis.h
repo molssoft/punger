@@ -37,17 +37,9 @@ class PeInfo;
 // Only seeds and decisions are kept. Decoded instructions and cross references are derived
 // from the bytes and are not stored.
 //
-// Everything is addressed by RVA so it survives relocation of the image. Saved as a line-based
-// text file next to the binary (<binary>.punger):
-//
-//   punger-analysis 1
-//   binary size=123456 hash=00ab12cd34ef5678
-//   func  0x1000 src=entry name="_start"
-//   range 0x2000 0x2100 data src=user
-//   label 0x2200 "error: %s"
-//   note  0x1260 "checks magic here"
-//
-// Unknown lines are ignored when loading, so newer files stay readable.
+// Everything is addressed by RVA so it survives relocation of the image. Saved as a SQLite
+// database next to the binary (<binary>.punger) with tables meta (version, binary size and hash,
+// image base), func, range, label and note. A file in any other format counts as damaged.
 class Analysis {
 public:
     // <binary>.punger
@@ -58,10 +50,8 @@ public:
 
     // Reads a saved analysis. Returns nullopt and fills `error` if the file is missing or damaged.
     static std::optional<Analysis> load(const std::filesystem::path& path, std::string& error);
-    static Analysis parse(const std::string& text);
 
     bool save(const std::filesystem::path& path) const;
-    std::string serialize() const;
 
     // Remember which binary this analysis belongs to (size and hash).
     bool bindTo(const std::filesystem::path& binary);

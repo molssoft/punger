@@ -1,11 +1,10 @@
 #include "analysis.h"
 
+#include "database.h"
 #include "pe_info.h"
 
 #include <cstdio>
 #include <fstream>
-#include <iterator>
-#include <sstream>
 
 namespace {
 
@@ -21,80 +20,31 @@ constexpr KindName kKinds[] = {
     {RangeKind::String, "string"}, {RangeKind::JumpTable, "jtab"},
 };
 
-std::string hex(std::uint64_t v, int width = 0) {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "0x%0*llx", width, static_cast<unsigned long long>(v));
-    return buf;
-}
-
-std::string quote(const std::string& s) {
-    std::string out = "\"";
-    for (char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            default: out += c;
-        }
-    }
-    return out + '"';
-}
-
-// Splits a line into whitespace-separated tokens; "quoted text" (with \ escapes) is one token.
-// A token like name="a b" keeps its prefix, and the quotes are removed.
-std::vector<std::string> tokenize(const std::string& line) {
-    std::vector<std::string> tokens;
-    std::string cur;
-    bool inQuote = false, any = false;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        char c = line[i];
-        if (inQuote) {
-            if (c == '\\' && i + 1 < line.size()) {
-                char n = line[++i];
-                cur += n == 'n' ? '\n' : n == 'r' ? '\r' : n;
-            } else if (c == '"') {
-                inQuote = false;
-            } else {
-                cur += c;
-            }
-        } else if (c == '"') {
-            inQuote = true;
-            any = true;
-        } else if (c == ' ' || c == '\t' || c == '\r') {
-            if (any || !cur.empty()) tokens.push_back(cur);
-            cur.clear();
-            any = false;
-        } else {
-            cur += c;
-        }
-    }
-    if (any || !cur.empty()) tokens.push_back(cur);
-    return tokens;
-}
-
-std::optional<std::uint64_t> parseNumber(const std::string& s) {
-    if (s.empty()) return std::nullopt;
-    try {
-        std::size_t used = 0;
-        auto v = std::stoull(s, &used, 0);
-        if (used != s.size()) return std::nullopt;
-        return v;
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-// Value of a "key=value" token, or nullopt if the token has another key.
-std::optional<std::string> keyValue(const std::string& token, const std::string& key) {
-    if (token.size() > key.size() && token.compare(0, key.size(), key) == 0 && token[key.size()] == '=')
-        return token.substr(key.size() + 1);
-    return std::nullopt;
-}
-
 Source parseSource(const std::string& s) {
     for (auto& e : kSources) if (s == e.name) return e.s;
     return Source::User;
+}
+
+RangeKind parseKind(const std::string& s) {
+    for (auto& e : kKinds) if (s == e.name) return e.k;
+    return RangeKind::Code;
+}
+
+constexpr int kSchemaVersion = 1;
+
+constexpr const char* kSchema = R"sql(
+CREATE TABLE IF NOT EXISTS meta  (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS func  (rva INTEGER PRIMARY KEY, name TEXT NOT NULL, src TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS range (start_rva INTEGER PRIMARY KEY, end_rva INTEGER NOT NULL,
+                                  kind TEXT NOT NULL, src TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS label (rva INTEGER PRIMARY KEY, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS note  (rva INTEGER PRIMARY KEY, text TEXT NOT NULL);
+)sql";
+
+std::string hex16(std::uint64_t v) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(v));
+    return buf;
 }
 
 }  // namespace
@@ -267,89 +217,110 @@ const std::string* Analysis::noteAt(std::uint32_t rva) const {
     return it == notes_.end() ? nullptr : &it->second;
 }
 
-// ---- text format ----
-
-std::string Analysis::serialize() const {
-    std::ostringstream out;
-    out << "punger-analysis 1\n";
-    if (bound_) {
-        char h[32];
-        std::snprintf(h, sizeof h, "%016llx", static_cast<unsigned long long>(binaryHash_));
-        out << "binary size=" << binarySize_ << " hash=" << h << "\n";
-    }
-    if (imageBase) out << "image_base " << hex(imageBase) << "\n";
-    for (auto& [rva, f] : functions_) {
-        out << "func " << hex(rva) << " src=" << toString(f.source);
-        if (!f.name.empty()) out << " name=" << quote(f.name);
-        out << "\n";
-    }
-    for (auto& [start, r] : ranges_)
-        out << "range " << hex(start) << ' ' << hex(r.end) << ' ' << toString(r.kind)
-            << " src=" << toString(r.source) << "\n";
-    for (auto& [rva, t] : labels_) out << "label " << hex(rva) << ' ' << quote(t) << "\n";
-    for (auto& [rva, t] : notes_) out << "note " << hex(rva) << ' ' << quote(t) << "\n";
-    return out.str();
-}
-
-Analysis Analysis::parse(const std::string& text) {
-    Analysis a;
-    std::istringstream in(text);
-    std::string line;
-    while (std::getline(in, line)) {
-        auto t = tokenize(line);
-        if (t.empty() || t[0][0] == '#') continue;
-        const std::string& cmd = t[0];
-
-        if (cmd == "binary") {
-            for (std::size_t i = 1; i < t.size(); ++i) {
-                if (auto v = keyValue(t[i], "size")) { if (auto n = parseNumber(*v)) a.binarySize_ = *n; }
-                else if (auto h = keyValue(t[i], "hash")) {
-                    if (auto n = parseNumber("0x" + *h)) { a.binaryHash_ = *n; a.bound_ = true; }
-                }
-            }
-        } else if (cmd == "image_base" && t.size() >= 2) {
-            if (auto n = parseNumber(t[1])) a.imageBase = *n;
-        } else if (cmd == "func" && t.size() >= 2) {
-            auto rva = parseNumber(t[1]);
-            if (!rva) continue;
-            Source src = Source::User;
-            std::string name;
-            for (std::size_t i = 2; i < t.size(); ++i) {
-                if (auto v = keyValue(t[i], "src")) src = parseSource(*v);
-                else if (auto n = keyValue(t[i], "name")) name = *n;
-            }
-            a.functions_[static_cast<std::uint32_t>(*rva)] = Function{static_cast<std::uint32_t>(*rva), name, src};
-        } else if (cmd == "range" && t.size() >= 4) {
-            auto s = parseNumber(t[1]);
-            auto e = parseNumber(t[2]);
-            if (!s || !e) continue;
-            RangeKind kind = RangeKind::Code;
-            for (auto& k : kKinds) if (t[3] == k.name) kind = k.k;
-            Source src = Source::User;
-            for (std::size_t i = 4; i < t.size(); ++i)
-                if (auto v = keyValue(t[i], "src")) src = parseSource(*v);
-            a.addRange(static_cast<std::uint32_t>(*s), static_cast<std::uint32_t>(*e), kind, src);
-        } else if ((cmd == "label" || cmd == "note") && t.size() >= 3) {
-            auto rva = parseNumber(t[1]);
-            if (!rva) continue;
-            (cmd == "label" ? a.labels_ : a.notes_)[static_cast<std::uint32_t>(*rva)] = t[2];
-        }
-        // anything else: written by a newer version, ignored
-    }
-    return a;
-}
+// ---- storage (SQLite) ----
 
 bool Analysis::save(const std::filesystem::path& path) const {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out << serialize();
-    return static_cast<bool>(out);
+    Database db;
+    if (!db.open(path) || !db.exec(kSchema)) {
+        // Not a database (e.g. a file from an older version): start over.
+        db.close();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (!db.open(path) || !db.exec(kSchema)) return false;
+    }
+
+    Transaction tx(db);
+    if (!tx.active()) return false;
+    if (!db.exec("DELETE FROM meta; DELETE FROM func; DELETE FROM range; "
+                 "DELETE FROM label; DELETE FROM note;"))
+        return false;
+
+    auto setMeta = [&](const char* key, const std::string& value) {
+        auto st = db.prepare("INSERT INTO meta(key, value) VALUES(?, ?)");
+        st.bindText(0, key);
+        st.bindText(1, value);
+        return st.run();
+    };
+    if (!setMeta("version", std::to_string(kSchemaVersion))) return false;
+    if (bound_ && (!setMeta("size", std::to_string(binarySize_)) || !setMeta("hash", hex16(binaryHash_))))
+        return false;
+    if (!setMeta("image_base", std::to_string(imageBase))) return false;
+
+    auto fn = db.prepare("INSERT INTO func(rva, name, src) VALUES(?, ?, ?)");
+    for (auto& [rva, f] : functions_) {
+        fn.reset();
+        fn.bindInt(0, rva);
+        fn.bindText(1, f.name);
+        fn.bindText(2, toString(f.source));
+        if (!fn.run()) return false;
+    }
+    auto rg = db.prepare("INSERT INTO range(start_rva, end_rva, kind, src) VALUES(?, ?, ?, ?)");
+    for (auto& [start, r] : ranges_) {
+        rg.reset();
+        rg.bindInt(0, start);
+        rg.bindInt(1, r.end);
+        rg.bindText(2, toString(r.kind));
+        rg.bindText(3, toString(r.source));
+        if (!rg.run()) return false;
+    }
+    auto saveText = [&](const char* sql, const std::map<std::uint32_t, std::string>& m) {
+        auto st = db.prepare(sql);
+        for (auto& [rva, text] : m) {
+            st.reset();
+            st.bindInt(0, rva);
+            st.bindText(1, text);
+            if (!st.run()) return false;
+        }
+        return true;
+    };
+    if (!saveText("INSERT INTO label(rva, text) VALUES(?, ?)", labels_) ||
+        !saveText("INSERT INTO note(rva, text) VALUES(?, ?)", notes_))
+        return false;
+
+    return tx.commit();
 }
 
 std::optional<Analysis> Analysis::load(const std::filesystem::path& path, std::string& error) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { error = "cannot open " + path.string(); return std::nullopt; }
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (text.rfind("punger-analysis ", 0) != 0) { error = "not a punger analysis file"; return std::nullopt; }
-    return parse(text);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) { error = "cannot open " + path.string(); return std::nullopt; }
+
+    Database db;
+    if (!db.open(path)) { error = db.error(); return std::nullopt; }
+
+    Analysis a;
+    {
+        auto st = db.prepare("SELECT key, value FROM meta");
+        if (!st.valid()) { error = "not a punger analysis file"; return std::nullopt; }
+        bool haveVersion = false, haveSize = false, haveHash = false;
+        while (st.step()) {
+            const std::string key = st.columnText(0), value = st.columnText(1);
+            try {
+                if (key == "version") { haveVersion = true; if (std::stoi(value) > kSchemaVersion) { error = "analysis file is from a newer version"; return std::nullopt; } }
+                else if (key == "size") { a.binarySize_ = std::stoull(value); haveSize = true; }
+                else if (key == "hash") { a.binaryHash_ = std::stoull(value, nullptr, 16); haveHash = true; }
+                else if (key == "image_base") a.imageBase = std::stoull(value);
+            } catch (...) {
+                error = "damaged analysis file";
+                return std::nullopt;
+            }
+        }
+        if (!haveVersion) { error = "not a punger analysis file"; return std::nullopt; }
+        a.bound_ = haveSize && haveHash;
+    }
+
+    auto fn = db.prepare("SELECT rva, name, src FROM func");
+    while (fn.step()) {
+        const auto rva = static_cast<std::uint32_t>(fn.columnInt(0));
+        a.functions_[rva] = Function{rva, fn.columnText(1), parseSource(fn.columnText(2))};
+    }
+    auto rg = db.prepare("SELECT start_rva, end_rva, kind, src FROM range");
+    while (rg.step())
+        a.addRange(static_cast<std::uint32_t>(rg.columnInt(0)), static_cast<std::uint32_t>(rg.columnInt(1)),
+                   parseKind(rg.columnText(2)), parseSource(rg.columnText(3)));
+    auto lb = db.prepare("SELECT rva, text FROM label");
+    while (lb.step()) a.labels_[static_cast<std::uint32_t>(lb.columnInt(0))] = lb.columnText(1);
+    auto nt = db.prepare("SELECT rva, text FROM note");
+    while (nt.step()) a.notes_[static_cast<std::uint32_t>(nt.columnInt(0))] = nt.columnText(1);
+
+    return a;
 }

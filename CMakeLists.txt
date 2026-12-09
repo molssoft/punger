@@ -64,6 +64,7 @@ add_executable(punger
     src/analysis.cpp
     src/disassembly.cpp
     src/console.cpp
+    src/database.cpp
     src/menu_view.cpp
     src/table_view.cpp
     src/drives.cpp
