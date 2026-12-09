@@ -227,6 +227,8 @@ std::string toString(const Condition& c) {
         case Rel::FOrdered: return "!unordered(" + l + ", " + r + ")";
         case Rel::BitSet: return "bit " + r + " of " + l + " is set";
         case Rel::BitClear: return "bit " + r + " of " + l + " is clear";
+        case Rel::CmpxchgOk: return "cmpxchg succeeded";
+        case Rel::CmpxchgFail: return "cmpxchg failed";
         case Rel::Always: return "true";
         case Rel::Never: return "false";
         case Rel::Unknown: return "?";
@@ -245,6 +247,14 @@ Condition resolveCondition(const Block& block, std::size_t index) {
     if (j == 0) return unknown;  // flags come from another block
     --j;
     const Inst& p = block.insts[j];
+
+    // cmpxchg sets ZF when it stored: "equal" says whether the exchange happened.
+    if (p.op == Op::Intrinsic && (p.text == "cmpxchg" || p.text == "lock cmpxchg") && p.a.kind == Operand::Kind::Mem) {
+        Condition c;
+        if (cond == Cond::E) c.rel = Rel::CmpxchgOk;
+        else if (cond == Cond::NE) c.rel = Rel::CmpxchgFail;
+        return c;
+    }
 
     // The operands the condition will be written in terms of.
     Operand lhs, rhs = Operand::makeImm(0, 0);
@@ -368,7 +378,103 @@ Condition resolveCondition(const Block& block, std::size_t index) {
     return unknown;
 }
 
-std::string toString(const Block& block, std::size_t index, const Namer& namer) {
+namespace {
+
+bool sameOperand(const Operand& x, const Operand& y) {
+    if (x.kind != y.kind || x.size != y.size) return false;
+    switch (x.kind) {
+        case Operand::Kind::None: return true;
+        case Operand::Kind::Reg: return x.reg == y.reg && x.high8 == y.high8;
+        case Operand::Kind::Xmm: return x.reg == y.reg;
+        case Operand::Kind::Temp: return x.temp == y.temp;
+        case Operand::Kind::Imm: return x.imm == y.imm;
+        case Operand::Kind::Mem:
+            return x.mem.base == y.mem.base && x.mem.index == y.mem.index && x.mem.scale == y.mem.scale &&
+                   x.mem.seg == y.mem.seg && x.mem.disp == y.mem.disp;
+    }
+    return false;
+}
+
+// Resolves the condition `cond` for a consumer that follows `tail`, which in turn follows the
+// start of block `cur`, whose flags come from before the block: every way into `cur` must give
+// the same comparison. `budget` bounds the work.
+struct EntryResolver {
+    const Function& f;
+    int budget = 300;
+    std::vector<bool> onPath;
+
+    EntryResolver(const Function& fn) : f(fn), onPath(fn.blocks.size(), false) {}
+
+    Condition resolve(std::size_t cur, const std::vector<Inst>& tail, Cond cond, int depth) {
+        const Condition unknown;
+        if (f.blocks[cur].start == f.entry || depth > 8) return unknown;
+        std::vector<std::size_t> preds;
+        for (std::size_t x = 0; x < f.blocks.size(); ++x) {
+            const Block& xb = f.blocks[x];
+            if (xb.fallthrough && *xb.fallthrough == f.blocks[cur].start) preds.push_back(x);
+            for (const Inst& in : xb.insts)
+                if ((in.op == Op::Br || (in.op == Op::Jmp && !in.external)) && in.target == f.blocks[cur].start)
+                    preds.push_back(x);
+        }
+        if (preds.empty()) return unknown;
+        std::sort(preds.begin(), preds.end());
+        preds.erase(std::unique(preds.begin(), preds.end()), preds.end());
+
+        onPath[cur] = true;
+        Condition result;
+        bool first = true, ok = true;
+        for (const std::size_t pi : preds) {
+            if (--budget < 0) { ok = false; break; }
+            const Block& p = f.blocks[pi];
+            std::vector<Inst> seq = p.insts;
+            seq.insert(seq.end(), tail.begin(), tail.end());
+            Inst consumer;
+            consumer.op = Op::Br;
+            consumer.cond = cond;
+            seq.push_back(consumer);
+            Condition c;
+            const bool writer = std::any_of(p.insts.begin(), p.insts.end(),
+                                            [](const Inst& in) { return in.flags != FlagEffect::None; });
+            if (writer) {
+                Block merged;
+                merged.insts = std::move(seq);
+                c = resolveCondition(merged, merged.insts.size() - 1);
+            } else if (!onPath[pi]) {
+                seq.pop_back();
+                c = resolve(pi, seq, cond, depth + 1);
+            }
+            if (c.rel == Rel::Unknown) { ok = false; break; }
+            if (first) {
+                result = c;
+                first = false;
+            } else if (c.rel != result.rel || !sameOperand(c.lhs, result.lhs) || !sameOperand(c.rhs, result.rhs)) {
+                ok = false;
+                break;
+            }
+        }
+        onPath[cur] = false;
+        return ok ? result : unknown;
+    }
+};
+
+}  // namespace
+
+Condition resolveCondition(const Function& f, std::size_t bi, std::size_t index) {
+    const Block& b = f.blocks[bi];
+    const Condition local = resolveCondition(b, index);
+    if (local.rel != Rel::Unknown) return local;
+    // Only a consumer whose flags come from before the block can be helped.
+    for (std::size_t k = 0; k < index; ++k)
+        if (b.insts[k].flags != FlagEffect::None) return local;
+    for (const Block& x : f.blocks)
+        if (!x.insts.empty() && x.insts.back().op == Op::JmpInd) return local;  // any block may be a target
+    const std::vector<Inst> tail(b.insts.begin(), b.insts.begin() + static_cast<std::ptrdiff_t>(index));
+    EntryResolver r(f);
+    return r.resolve(bi, tail, b.insts[index].cond, 0);
+}
+
+namespace {
+std::string lineText(const Block& block, std::size_t index, const Namer& namer, const Function* f, std::size_t bi) {
     const Inst& in = block.insts[index];
     const std::string d = toString(in.dst), a = toString(in.a), b = toString(in.b);
 
@@ -417,17 +523,17 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
         case Op::Bt: return "bt " + a + ", " + b;
         case Op::FCmp: return "fcmp " + a + ", " + b;
         case Op::SetCC: {
-            const Condition c = resolveCondition(block, index);
+            const Condition c = (f ? resolveCondition(*f, bi, index) : resolveCondition(block, index));
             return d + " = (" + (c.rel == Rel::Unknown ? std::string("?") + toString(in.cond) : toString(c)) + ")";
         }
         case Op::CMov: {
-            const Condition c = resolveCondition(block, index);
+            const Condition c = (f ? resolveCondition(*f, bi, index) : resolveCondition(block, index));
             return "if (" + (c.rel == Rel::Unknown ? std::string("?") + toString(in.cond) : toString(c)) + ") " + d +
                    " = " + a;
         }
         case Op::Jmp: return (in.external ? "tailcall " : "goto ") + jumpTarget();
         case Op::Br: {
-            const Condition c = resolveCondition(block, index);
+            const Condition c = (f ? resolveCondition(*f, bi, index) : resolveCondition(block, index));
             return "if (" + (c.rel == Rel::Unknown ? std::string("?") + toString(in.cond) : toString(c)) +
                    ") goto " + jumpTarget();
         }
@@ -449,6 +555,15 @@ std::string toString(const Block& block, std::size_t index, const Namer& namer) 
             return "asm { " + in.text + " }" + (in.raw.empty() ? std::string() : "  // " + in.raw);
     }
     return "?";
+}
+}  // namespace
+
+std::string toString(const Block& block, std::size_t index, const Namer& namer) {
+    return lineText(block, index, namer, nullptr, 0);
+}
+
+std::string toString(const Function& f, std::size_t bi, std::size_t index, const Namer& namer) {
+    return lineText(f.blocks[bi], index, namer, &f, bi);
 }
 
 std::string toString(const Function& f, const Namer& namer) {
@@ -476,7 +591,7 @@ std::string toString(const Function& f, const Namer& namer) {
         for (std::size_t i = 0; i < b.insts.size(); ++i) {
             char addr[24];
             std::snprintf(addr, sizeof addr, "  %llX   ", static_cast<unsigned long long>(b.insts[i].addr));
-            out += addr + toString(b, i, namer) + "\n";
+            out += addr + toString(f, static_cast<std::size_t>(&b - f.blocks.data()), i, namer) + "\n";
         }
         if (b.fallthrough) {
             const bool br = !b.insts.empty() && b.insts.back().op == Op::Br;

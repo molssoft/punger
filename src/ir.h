@@ -162,6 +162,7 @@ enum class Rel : std::uint8_t {
     BitSet, BitClear,      // bit rhs of lhs is set / clear
     FEq, FNe, FLt, FGe, FLe, FGt,   // floating point comparisons (comisd; a NaN operand is not told apart)
     FUnordered, FOrdered,           // either operand is a NaN / neither is
+    CmpxchgOk, CmpxchgFail,         // the cmpxchg whose flags these are stored (ZF set) / did not store
     Always, Never,
     Unknown,               // flags come from somewhere the IR does not know (other block, unmodelled op)
 };
@@ -176,6 +177,10 @@ struct Condition {
 // is in another block, does not model the flags the condition needs, or one of its operands was
 // overwritten before the consumer.
 Condition resolveCondition(const Block& block, std::size_t index);
+// The same for `f.blocks[bi].insts[index]`; when the flags are set before the block, also looks
+// back through the blocks that lead into it: it resolves if every way in gives the same comparison
+// (not in functions with indirect jumps, not past the entry, within a bounded search).
+Condition resolveCondition(const Function& f, std::size_t bi, std::size_t index);
 
 // Finds the arguments of `f`: argument registers read before they are written on some path from
 // the entry, and stack slots above the shadow space that are read. Only a lower bound: an argument
@@ -193,6 +198,8 @@ std::string toString(const Operand& o);
 std::string toString(const Condition& c);
 // One line, without the address column: "rax = rax + 0x28", "if (eax <s 10) goto 0x140001020".
 std::string toString(const Block& block, std::size_t index, const Namer& namer = {});
+// The same, with conditions resolved across blocks as resolveCondition(f, bi, index) does.
+std::string toString(const Function& f, std::size_t bi, std::size_t index, const Namer& namer = {});
 // The whole function, one instruction per line: "140001004   rax = rax + 5".
 std::string toString(const Function& f, const Namer& namer = {});
 

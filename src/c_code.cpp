@@ -181,7 +181,7 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
             const ir::FrameKind k = frame.at(bi, i);
             if (k == ir::FrameKind::None) {
                 Stmt s;
-                s.text = ir::toString(b, i, namer) + ";";
+                s.text = ir::toString(f, bi, i, namer) + ";";
                 s.srcAddrs = {in.addr};
                 addSources(s, extra[i]);
                 if (!callArgs[i].empty()) {
@@ -192,7 +192,7 @@ Function build(const ir::Function& f, const ir::Namer& namer) {
                         std::string expr = kRegNames[kArgRegs[n]];  // not set up here: the register as it is
                         for (const auto& arg : callArgs[i]) {
                             if (arg.first != n) continue;
-                            const std::string line = ir::toString(b, arg.second, namer);
+                            const std::string line = ir::toString(f, bi, arg.second, namer);
                             expr = line.substr(line.find(" = ") + 3);
                             addSources(s, {b.insts[arg.second].addr});
                         }
