@@ -375,6 +375,13 @@ Condition resolveCondition(const Block& block, std::size_t index) {
                 case Cond::GE: return make(Rel::SGe);
                 case Cond::LE: return make(Rel::SLe);
                 case Cond::G: return make(Rel::SGt);
+                // Against zero SF is the sign of the left side and OF is clear.
+                case Cond::S:
+                    if (rhs.kind == Operand::Kind::Imm && rhs.imm == 0) return make(Rel::SLt);
+                    return unknown;
+                case Cond::NS:
+                    if (rhs.kind == Operand::Kind::Imm && rhs.imm == 0) return make(Rel::SGe);
+                    return unknown;
                 default: return unknown;
             }
         case Shape::FloatCompare:

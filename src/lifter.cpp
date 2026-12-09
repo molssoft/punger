@@ -440,7 +440,9 @@ bool Lowerer::lowerBitScan(const char* name) {
         if (!conv(ops_[1], sz, s)) return false;
         s = val(s);
     }
-    return intrinsic(name, d, s);
+    if (!intrinsic(name, d, s)) return false;
+    if (insn_.operand_count_visible == 1) out.back().flags = FlagEffect::None;  // bswap leaves the flags alone
+    return true;
 }
 
 // mul / imul with one operand: rdx:rax = rax * x.
